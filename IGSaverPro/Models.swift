@@ -129,6 +129,35 @@ struct StoryViewerSession: Identifiable {
     let items: [StoryItem]
     let initialIndex: Int
     let title: String
+    var username: String = ""
+    var profilePic: String = ""
+    var sourceType: String = "story"
+    var highlightTitle: String = ""
+    var highlightId: String = ""
+}
+
+struct StoryHistoryEntry: Codable, Identifiable, Equatable {
+    let id: String
+    let username: String
+    var profile_pic: String
+    let url: String
+    let thumbnail: String
+    let media_type: String
+    let filename: String
+    var taken_at: String
+    var source_type: String
+    var highlight_title: String
+    var highlight_id: String
+    var viewed: Bool
+    var downloaded: Bool
+    var viewed_at: Date
+    var downloaded_at: Date?
+    var updated_at: Date
+}
+
+struct StoryHistorySheetSession: Identifiable {
+    let id = UUID()
+    let filterUsername: String?
 }
 
 struct MorePostsResponse: Codable {

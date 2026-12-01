@@ -25,6 +25,7 @@ struct ContentView: View {
     // Hoja de Login, Configuración y Detalle de Publicación
     @State private var showingLoginSheet = false
     @State private var showingSettingsSheet = false
+    @State private var activeStoryHistorySheet: StoryHistorySheetSession?
     @State private var selectedPost: PostItem?
     @State private var activeFollowList: FollowListSession?
 
@@ -229,11 +230,31 @@ struct ContentView: View {
             }
             .sheet(isPresented: $showingSettingsSheet) {
                 SettingsSheetView(
+                    api: api,
                     isChristmasMode: $isChristmasMode,
                     faceIdEnabled: $faceIdEnabled,
-                    privacyScheduleEnabled: $privacyScheduleEnabled
+                    privacyScheduleEnabled: $privacyScheduleEnabled,
+                    onOpenStoryHistory: {
+                        showingSettingsSheet = false
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
+                            activeStoryHistorySheet = StoryHistorySheetSession(filterUsername: nil)
+                        }
+                    }
                 )
                 .presentationDetents([.medium, .large])
+                .presentationDragIndicator(.visible)
+            }
+            .sheet(item: $activeStoryHistorySheet) { histSession in
+                StoryHistorySheetView(
+                    api: api,
+                    filterUsername: histSession.filterUsername,
+                    onSelectUsername: { uname in
+                        activeStoryHistorySheet = nil
+                        inputText = uname
+                        Task { await handleResolve() }
+                    }
+                )
+                .presentationDetents([.large])
                 .presentationDragIndicator(.visible)
             }
             }
@@ -312,6 +333,31 @@ struct ContentView: View {
                 }
             }
             Spacer()
+            Button {
+                activeStoryHistorySheet = StoryHistorySheetSession(filterUsername: nil)
+            } label: {
+                ZStack(alignment: .topTrailing) {
+                    Image(systemName: "clock.arrow.circlepath")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundColor(.purple)
+                        .frame(width: 32, height: 32)
+                        .background(Color.purple.opacity(0.16))
+                        .overlay(
+                            Circle().stroke(Color.purple.opacity(0.4), lineWidth: 1)
+                        )
+                        .clipShape(Circle())
+                    if !api.storyHistory.isEmpty {
+                        Text("\(min(api.storyHistory.count, 99))")
+                            .font(.system(size: 8, weight: .heavy))
+                            .foregroundColor(.white)
+                            .padding(.horizontal, 4)
+                            .padding(.vertical, 1)
+                            .background(Color.pink)
+                            .clipShape(Capsule())
+                            .offset(x: 4, y: -3)
+                    }
+                }
+            }
             Button {
                 showingSettingsSheet = true
             } label: {
@@ -655,7 +701,10 @@ struct ContentView: View {
                         activeStorySession = StoryViewerSession(
                             items: stories,
                             initialIndex: 0,
-                            title: "@\(user.username) · Historias"
+                            title: "@\(user.username) · Historias",
+                            username: user.username,
+                            profilePic: user.profile_pic_hd,
+                            sourceType: "story"
                         )
                     }
                 }
@@ -773,7 +822,10 @@ struct ContentView: View {
                         activeStorySession = StoryViewerSession(
                             items: stories,
                             initialIndex: 0,
-                            title: "@\(user.username) · Historias"
+                            title: "@\(user.username) · Historias",
+                            username: user.username,
+                            profilePic: user.profile_pic_hd,
+                            sourceType: "story"
                         )
                     } else {
                         api.toastMessage = "Este usuario no tiene historias activas hoy."
@@ -857,6 +909,28 @@ struct ContentView: View {
                         .cornerRadius(12)
                     }
                 }
+            }
+
+            // Botón de Historial de Historias vistas y descargadas de esta cuenta
+            let accHistoryCount = api.storyHistoryForAccount(user.username).count
+            Button {
+                activeStoryHistorySheet = StoryHistorySheetSession(filterUsername: user.username)
+            } label: {
+                HStack(spacing: 8) {
+                    Image(systemName: "clock.arrow.circlepath")
+                        .font(.system(size: 13, weight: .bold))
+                    Text("Historias vistas y descargadas (\(accHistoryCount))")
+                        .font(.system(size: 13, weight: .semibold))
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 10)
+                .background(Color.purple.opacity(0.16))
+                .foregroundColor(Color(red: 0.91, green: 0.84, blue: 1.0))
+                .cornerRadius(12)
+                .overlay(
+                    RoundedRectangle(cornerRadius: 12)
+                        .stroke(Color.purple.opacity(0.42), lineWidth: 1)
+                )
             }
 
             // Bandeja de Destacadas
@@ -1162,7 +1236,10 @@ struct ContentView: View {
                     activeStorySession = StoryViewerSession(
                         items: items,
                         initialIndex: 0,
-                        title: "@\(uname) · Historias"
+                        title: "@\(uname) · Historias",
+                        username: uname,
+                        sourceType: res.type == "highlight" ? "highlight" : "story",
+                        highlightTitle: res.type == "highlight" ? "Destacada" : ""
                     )
                 }
             }
@@ -1295,7 +1372,11 @@ struct HighlightExplorerSheetView: View {
                             innerStorySession = StoryViewerSession(
                                 items: highlight.items,
                                 initialIndex: 0,
-                                title: "✨ \(highlight.title)"
+                                title: "✨ \(highlight.title)",
+                                username: highlight.username,
+                                sourceType: "highlight",
+                                highlightTitle: highlight.title,
+                                highlightId: highlight.pk
                             )
                         } label: {
                             HStack {
@@ -1374,7 +1455,11 @@ struct HighlightExplorerSheetView: View {
                                             innerStorySession = StoryViewerSession(
                                                 items: highlight.items,
                                                 initialIndex: idx,
-                                                title: "✨ \(highlight.title)"
+                                                title: "✨ \(highlight.title)",
+                                                username: highlight.username,
+                                                sourceType: "highlight",
+                                                highlightTitle: highlight.title,
+                                                highlightId: highlight.pk
                                             )
                                         }
 
@@ -1406,6 +1491,14 @@ struct HighlightExplorerSheetView: View {
                                             .foregroundColor(.gray)
                                         Spacer()
                                         Button {
+                                            api.recordStoryHistory(
+                                                item: item,
+                                                username: highlight.username,
+                                                sourceType: "highlight",
+                                                highlightTitle: highlight.title,
+                                                highlightId: highlight.pk,
+                                                action: "downloaded"
+                                            )
                                             Task { await api.saveMediaToPhotos(item: item) }
                                         } label: {
                                             Image(systemName: "square.and.arrow.down")
@@ -1464,6 +1557,14 @@ struct HighlightExplorerSheetView: View {
         defer { isDownloadingBatch = false }
         for idx in selectedIndices {
             let item = highlight.items[idx]
+            api.recordStoryHistory(
+                item: item,
+                username: highlight.username,
+                sourceType: "highlight",
+                highlightTitle: highlight.title,
+                highlightId: highlight.pk,
+                action: "downloaded"
+            )
             await api.saveMediaToPhotos(item: item)
         }
         api.toastMessage = "✅ Se guardaron \(selectedIndices.count) historia(s) en Fotos."
@@ -1739,11 +1840,33 @@ struct AnonymousStoryPlayerView: View {
                             .font(.system(size: 15, weight: .bold))
                             .foregroundColor(.white)
                             .lineLimit(1)
-                        Text("🕵️‍♂️ Viendo en Modo 100% Anónimo \(hasCurrent ? (items[currentIndex].taken_at ?? "") : "")")
+                        Text(playerSubtitle(hasCurrent: hasCurrent, item: hasCurrent ? items[currentIndex] : nil))
                             .font(.system(size: 11, weight: .medium))
                             .foregroundColor(.green)
+                            .lineLimit(1)
                     }
                     Spacer()
+                    Button {
+                        api.setAutoSaveViewedStories(!api.autoSaveViewedStories)
+                        if api.autoSaveViewedStories && hasCurrent {
+                            recordCurrentViewed(items[currentIndex])
+                        }
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: api.autoSaveViewedStories ? "tray.and.arrow.down.fill" : "tray")
+                                .font(.system(size: 11, weight: .bold))
+                            Text(api.autoSaveViewedStories ? "Auto" : "Off")
+                                .font(.system(size: 11, weight: .bold))
+                        }
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 6)
+                        .background(api.autoSaveViewedStories ? Color.green.opacity(0.24) : Color.white.opacity(0.14))
+                        .foregroundColor(api.autoSaveViewedStories ? .green : .white.opacity(0.75))
+                        .overlay(
+                            Capsule().stroke(api.autoSaveViewedStories ? Color.green.opacity(0.6) : Color.white.opacity(0.2), lineWidth: 1)
+                        )
+                        .clipShape(Capsule())
+                    }
                     Button(action: onClose) {
                         Image(systemName: "xmark.circle.fill")
                             .font(.system(size: 30))
@@ -1780,6 +1903,15 @@ struct AnonymousStoryPlayerView: View {
                     Button {
                         guard !isSavingCurrent else { return }
                         isSavingCurrent = true
+                        api.recordStoryHistory(
+                            item: current,
+                            username: resolvedSessionUsername(),
+                            profilePic: session.profilePic,
+                            sourceType: session.sourceType,
+                            highlightTitle: session.highlightTitle,
+                            highlightId: session.highlightId,
+                            action: "downloaded"
+                        )
                         Task {
                             await api.saveMediaToPhotos(item: current)
                             isSavingCurrent = false
@@ -1836,6 +1968,51 @@ struct AnonymousStoryPlayerView: View {
                     }
                 }
         )
+        .onAppear {
+            if api.autoSaveViewedStories, session.items.indices.contains(currentIndex) {
+                recordCurrentViewed(session.items[currentIndex])
+            }
+        }
+        .onChange(of: currentIndex) { newIdx in
+            if api.autoSaveViewedStories, session.items.indices.contains(newIdx) {
+                recordCurrentViewed(session.items[newIdx])
+            }
+        }
+    }
+
+    private func resolvedSessionUsername() -> String {
+        if !session.username.isEmpty { return session.username }
+        let cleaned = session.title
+            .replacingOccurrences(of: "@", with: "")
+            .components(separatedBy: " ")
+            .first ?? "usuario"
+        return cleaned.isEmpty ? "usuario" : cleaned
+    }
+
+    private func recordCurrentViewed(_ item: StoryItem) {
+        api.recordStoryHistory(
+            item: item,
+            username: resolvedSessionUsername(),
+            profilePic: session.profilePic,
+            sourceType: session.sourceType,
+            highlightTitle: session.highlightTitle,
+            highlightId: session.highlightId,
+            action: "viewed"
+        )
+    }
+
+    private func playerSubtitle(hasCurrent: Bool, item: StoryItem?) -> String {
+        var parts = ["🕵️‍♂️ Anónimo"]
+        if session.sourceType == "highlight", !session.highlightTitle.isEmpty {
+            parts.append("✨ \(session.highlightTitle)")
+        }
+        if let taken = item?.taken_at, !taken.isEmpty {
+            parts.append(taken)
+        }
+        if api.autoSaveViewedStories {
+            parts.append("💾 Guardada")
+        }
+        return parts.joined(separator: " · ")
     }
 }
 
@@ -3254,9 +3431,11 @@ enum PrivacyScheduleHelper {
 
 struct SettingsSheetView: View {
     @Environment(\.dismiss) private var dismiss
+    @ObservedObject var api: APIClient
     @Binding var isChristmasMode: Bool
     @Binding var faceIdEnabled: Bool
     @Binding var privacyScheduleEnabled: Bool
+    var onOpenStoryHistory: () -> Void
 
     var body: some View {
         NavigationStack {
@@ -3294,6 +3473,49 @@ struct SettingsSheetView: View {
                                 }
                             }
                             .tint(.green)
+                        }
+                        .padding(16)
+                        .background(Color.white.opacity(0.05))
+                        .cornerRadius(16)
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 16)
+                                .stroke(Color.white.opacity(0.09), lineWidth: 1)
+                        )
+
+                        VStack(alignment: .leading, spacing: 14) {
+                            Label("Historial de Historias", systemImage: "clock.arrow.circlepath")
+                                .font(.system(size: 14, weight: .bold))
+                                .foregroundColor(.white)
+
+                            Toggle(isOn: Binding(
+                                get: { api.autoSaveViewedStories },
+                                set: { api.setAutoSaveViewedStories($0) }
+                            )) {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text("Modo guardado al ver historias")
+                                        .font(.system(size: 14, weight: .semibold))
+                                        .foregroundColor(.white)
+                                    Text("Guarda automáticamente cada historia que veas para descargarla después")
+                                        .font(.system(size: 11))
+                                        .foregroundColor(.gray)
+                                }
+                            }
+                            .tint(.green)
+
+                            Button {
+                                onOpenStoryHistory()
+                            } label: {
+                                HStack {
+                                    Image(systemName: "clock.arrow.circlepath")
+                                    Text("Ver historial de historias (\(api.storyHistory.count))")
+                                }
+                                .font(.system(size: 13, weight: .semibold))
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 10)
+                                .background(Color.purple.opacity(0.2))
+                                .foregroundColor(Color(red: 0.91, green: 0.84, blue: 1.0))
+                                .cornerRadius(12)
+                            }
                         }
                         .padding(16)
                         .background(Color.white.opacity(0.05))
@@ -3624,3 +3846,398 @@ struct AppPrivacyGateView: View {
     }
 }
 
+
+
+// MARK: - Historial de Historias Vistas y Descargadas (Global y Por Cuenta)
+struct StoryHistorySheetView: View {
+    @Environment(\.dismiss) private var dismiss
+    @ObservedObject var api: APIClient
+    let filterUsername: String?
+    var onSelectUsername: ((String) -> Void)? = nil
+
+    @State private var filterMode: String = "all" // all | downloaded | viewed
+    @State private var searchQuery: String = ""
+    @State private var innerStorySession: StoryViewerSession?
+    @State private var downloadingIds: Set<String> = []
+
+    private var baseEntries: [StoryHistoryEntry] {
+        if let u = filterUsername, !u.isEmpty {
+            return api.storyHistoryForAccount(u)
+        }
+        return api.storyHistory
+    }
+
+    private var filteredEntries: [StoryHistoryEntry] {
+        var list = baseEntries
+        if filterMode == "downloaded" {
+            list = list.filter { $0.downloaded }
+        } else if filterMode == "viewed" {
+            list = list.filter { $0.viewed }
+        }
+        let q = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if !q.isEmpty {
+            list = list.filter { entry in
+                entry.username.lowercased().contains(q) ||
+                entry.highlight_title.lowercased().contains(q) ||
+                (entry.source_type == "story" && "historia activa".contains(q)) ||
+                entry.media_type.lowercased().contains(q)
+            }
+        }
+        return list
+    }
+
+    private var headerTitle: String {
+        if let u = filterUsername, !u.isEmpty {
+            return "Historias de @\(u)"
+        }
+        return "Historial de Historias"
+    }
+
+    var body: some View {
+        NavigationStack {
+            ZStack {
+                Color(red: 0.05, green: 0.05, blue: 0.08).ignoresSafeArea()
+
+                VStack(spacing: 12) {
+                    // Banner de Modo Guardado Automático
+                    HStack(spacing: 10) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("💾 Modo guardado al ver historias")
+                                .font(.system(size: 13, weight: .bold))
+                                .foregroundColor(.white)
+                            Text(api.autoSaveViewedStories
+                                 ? "Activo: cada historia que ves se guarda para descargarla después"
+                                 : "Desactivado: solo se guardarán las historias que descargues")
+                                .font(.system(size: 11))
+                                .foregroundColor(.gray)
+                        }
+                        Spacer()
+                        Toggle("", isOn: Binding(
+                            get: { api.autoSaveViewedStories },
+                            set: { api.setAutoSaveViewedStories($0) }
+                        ))
+                        .labelsHidden()
+                        .tint(.green)
+                    }
+                    .padding(12)
+                    .background(api.autoSaveViewedStories ? Color.green.opacity(0.12) : Color.white.opacity(0.05))
+                    .cornerRadius(14)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 14)
+                            .stroke(api.autoSaveViewedStories ? Color.green.opacity(0.35) : Color.white.opacity(0.08), lineWidth: 1)
+                    )
+                    .padding(.horizontal, 16)
+
+                    // Filtros rápidos
+                    HStack(spacing: 8) {
+                        filterPill(id: "all", title: "Todas (\(baseEntries.count))")
+                        filterPill(id: "downloaded", title: "📥 Descargadas (\(baseEntries.filter { $0.downloaded }.count))")
+                        filterPill(id: "viewed", title: "👁️ Vistas (\(baseEntries.filter { $0.viewed }.count))")
+                    }
+                    .padding(.horizontal, 16)
+
+                    // Buscador
+                    HStack(spacing: 8) {
+                        Image(systemName: "magnifyingglass")
+                            .foregroundColor(.gray)
+                        TextField(
+                            filterUsername == nil ? "Buscar por @usuario o destacada..." : "Filtrar por nombre de destacada...",
+                            text: $searchQuery
+                        )
+                        .foregroundColor(.white)
+                        .autocapitalization(.none)
+                        .disableAutocorrection(true)
+                        if !searchQuery.isEmpty {
+                            Button { searchQuery = "" } label: {
+                                Image(systemName: "xmark.circle.fill").foregroundColor(.gray)
+                            }
+                        }
+                    }
+                    .padding(11)
+                    .background(Color.white.opacity(0.07))
+                    .cornerRadius(12)
+                    .padding(.horizontal, 16)
+
+                    if filteredEntries.isEmpty {
+                        Spacer()
+                        VStack(spacing: 10) {
+                            Image(systemName: "clock.arrow.circlepath")
+                                .font(.system(size: 38))
+                                .foregroundColor(.gray.opacity(0.6))
+                            Text(baseEntries.isEmpty
+                                 ? "Aún no hay historias guardadas aquí."
+                                 : "No hay historias que coincidan con el filtro.")
+                                .font(.system(size: 14, weight: .semibold))
+                                .foregroundColor(.gray)
+                                .multilineTextAlignment(.center)
+                            if baseEntries.isEmpty {
+                                Text("Al ver o descargar cualquier historia o destacada aparecerá aquí automáticamente.")
+                                    .font(.system(size: 12))
+                                    .foregroundColor(.gray.opacity(0.8))
+                                    .multilineTextAlignment(.center)
+                                    .padding(.horizontal, 28)
+                            }
+                        }
+                        Spacer()
+                    } else {
+                        ScrollView {
+                            LazyVStack(spacing: 10) {
+                                ForEach(filteredEntries) { entry in
+                                    storyHistoryCard(entry)
+                                }
+                            }
+                            .padding(.horizontal, 16)
+                            .padding(.bottom, 24)
+                        }
+                    }
+                }
+                .padding(.top, 8)
+
+                if let session = innerStorySession {
+                    AnonymousStoryPlayerView(
+                        session: session,
+                        api: api,
+                        onClose: { innerStorySession = nil }
+                    )
+                    .transition(.opacity)
+                    .zIndex(20)
+                }
+
+                if innerStorySession == nil {
+                    VStack {
+                        Spacer()
+                        ModalFeedbackBanner(api: api)
+                            .padding(.bottom, 16)
+                    }
+                    .zIndex(25)
+                }
+            }
+            .navigationTitle(headerTitle)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar(innerStorySession == nil ? .visible : .hidden, for: .navigationBar)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Cerrar") { dismiss() }
+                        .foregroundColor(.white)
+                }
+                if !baseEntries.isEmpty {
+                    ToolbarItem(placement: .confirmationAction) {
+                        Button("Limpiar") {
+                            api.clearStoryHistory(forAccount: filterUsername)
+                        }
+                        .foregroundColor(.pink)
+                    }
+                }
+            }
+        }
+        .preferredColorScheme(.dark)
+    }
+
+    private func filterPill(id: String, title: String) -> some View {
+        let active = filterMode == id
+        return Button {
+            filterMode = id
+        } label: {
+            Text(title)
+                .font(.system(size: 11, weight: .bold))
+                .lineLimit(1)
+                .minimumScaleFactor(0.8)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 7)
+                .frame(maxWidth: .infinity)
+                .background(active ? Color.pink.opacity(0.25) : Color.white.opacity(0.06))
+                .foregroundColor(active ? .white : .gray)
+                .overlay(
+                    Capsule().stroke(active ? Color.pink.opacity(0.6) : Color.white.opacity(0.08), lineWidth: 1)
+                )
+                .clipShape(Capsule())
+        }
+    }
+
+    private func storyHistoryCard(_ entry: StoryHistoryEntry) -> some View {
+        let isHighlight = entry.source_type == "highlight" && !entry.highlight_title.isEmpty
+        let isDownloading = downloadingIds.contains(entry.id)
+
+        return HStack(spacing: 12) {
+            ZStack(alignment: .bottomLeading) {
+                SmartThumbnailView(
+                    rawURL: entry.thumbnail,
+                    api: api,
+                    contentMode: .fill
+                )
+                .frame(width: 62, height: 92)
+                .clipped()
+                .cornerRadius(10)
+
+                Text(entry.media_type == "video" ? "▶ Video" : "📷 Foto")
+                    .font(.system(size: 9, weight: .bold))
+                    .foregroundColor(.white)
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 2)
+                    .background(Color.black.opacity(0.75))
+                    .cornerRadius(5)
+                    .padding(4)
+            }
+            .onTapGesture {
+                openEntryViewer(entry)
+            }
+
+            VStack(alignment: .leading, spacing: 5) {
+                if filterUsername == nil {
+                    Button {
+                        onSelectUsername?(entry.username)
+                    } label: {
+                        Text("@\(entry.username)")
+                            .font(.system(size: 14, weight: .bold))
+                            .foregroundColor(.white)
+                            .lineLimit(1)
+                    }
+                }
+
+                // Origen: de qué destacada era o historia activa
+                Text(isHighlight ? "✨ Destacada: \(entry.highlight_title)" : "⭕ Historia activa")
+                    .font(.system(size: 11, weight: .bold))
+                    .foregroundColor(isHighlight ? Color.yellow : Color.pink.opacity(0.9))
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 3)
+                    .background(isHighlight ? Color.orange.opacity(0.16) : Color.pink.opacity(0.16))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 7)
+                            .stroke(isHighlight ? Color.orange.opacity(0.35) : Color.pink.opacity(0.35), lineWidth: 1)
+                    )
+                    .cornerRadius(7)
+                    .lineLimit(1)
+
+                HStack(spacing: 6) {
+                    if entry.downloaded {
+                        Text("📥 Descargada")
+                            .font(.system(size: 10, weight: .bold))
+                            .foregroundColor(.green)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(Color.green.opacity(0.18))
+                            .cornerRadius(6)
+                    }
+                    if entry.viewed {
+                        Text("👁️ Vista")
+                            .font(.system(size: 10, weight: .bold))
+                            .foregroundColor(.purple)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(Color.purple.opacity(0.2))
+                            .cornerRadius(6)
+                    }
+                    Text(relativeTime(entry.downloaded_at ?? entry.viewed_at))
+                        .font(.system(size: 10))
+                        .foregroundColor(.gray)
+                }
+
+                HStack(spacing: 6) {
+                    Button {
+                        openEntryViewer(entry)
+                    } label: {
+                        Text("👁️ Ver")
+                            .font(.system(size: 11, weight: .bold))
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 6)
+                            .background(Color.white.opacity(0.1))
+                            .foregroundColor(.white)
+                            .cornerRadius(8)
+                    }
+
+                    Button {
+                        guard !isDownloading else { return }
+                        downloadingIds.insert(entry.id)
+                        let storyItem = StoryItem(
+                            pk: nil,
+                            media_type: entry.media_type,
+                            url: entry.url,
+                            thumbnail: entry.thumbnail,
+                            taken_at: entry.taken_at,
+                            filename: entry.filename
+                        )
+                        api.recordStoryHistory(
+                            item: storyItem,
+                            username: entry.username,
+                            profilePic: entry.profile_pic,
+                            sourceType: entry.source_type,
+                            highlightTitle: entry.highlight_title,
+                            highlightId: entry.highlight_id,
+                            action: "downloaded"
+                        )
+                        Task {
+                            await api.saveMediaToPhotos(item: storyItem)
+                            downloadingIds.remove(entry.id)
+                        }
+                    } label: {
+                        HStack(spacing: 4) {
+                            if isDownloading {
+                                ProgressView().scaleEffect(0.65).tint(.pink)
+                            }
+                            Text(entry.downloaded ? "📥 Otra vez" : "📥 Descargar")
+                        }
+                        .font(.system(size: 11, weight: .bold))
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 6)
+                        .background(Color.pink.opacity(0.22))
+                        .foregroundColor(.pink)
+                        .cornerRadius(8)
+                    }
+
+                    Spacer()
+
+                    Button {
+                        api.removeStoryHistoryEntry(id: entry.id)
+                    } label: {
+                        Image(systemName: "trash")
+                            .font(.system(size: 12))
+                            .foregroundColor(.gray)
+                            .padding(6)
+                    }
+                }
+            }
+        }
+        .padding(10)
+        .background(Color.white.opacity(0.05))
+        .cornerRadius(14)
+        .overlay(
+            RoundedRectangle(cornerRadius: 14)
+                .stroke(Color.white.opacity(0.08), lineWidth: 1)
+        )
+    }
+
+    private func openEntryViewer(_ entry: StoryHistoryEntry) {
+        let storyItem = StoryItem(
+            pk: nil,
+            media_type: entry.media_type,
+            url: entry.url,
+            thumbnail: entry.thumbnail,
+            taken_at: entry.taken_at,
+            filename: entry.filename
+        )
+        let title = (entry.source_type == "highlight" && !entry.highlight_title.isEmpty)
+            ? "✨ \(entry.highlight_title) (@\(entry.username))"
+            : "@\(entry.username) · Historia"
+        innerStorySession = StoryViewerSession(
+            items: [storyItem],
+            initialIndex: 0,
+            title: title,
+            username: entry.username,
+            profilePic: entry.profile_pic,
+            sourceType: entry.source_type,
+            highlightTitle: entry.highlight_title,
+            highlightId: entry.highlight_id
+        )
+    }
+
+    private func relativeTime(_ date: Date) -> String {
+        let diff = max(0, Int(Date().timeIntervalSince(date)))
+        if diff < 60 { return "Ahora" }
+        if diff < 3600 { return "Hace \(diff / 60)m" }
+        if diff < 86400 { return "Hace \(diff / 3600)h" }
+        let df = DateFormatter()
+        df.locale = Locale(identifier: "es_MX")
+        df.dateFormat = "d MMM"
+        return df.string(from: date)
+    }
+}

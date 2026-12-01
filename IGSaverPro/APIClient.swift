@@ -15,6 +15,8 @@ class APIClient: ObservableObject {
     @Published var errorMessage: String?
     @Published var toastMessage: String?
     @Published var savedAccounts: [SavedLoginAccount] = []
+    @Published var storyHistory: [StoryHistoryEntry] = []
+    @Published var autoSaveViewedStories: Bool = true
     static let cloudWorkerURL = "https://igsaver-cloud.societext.workers.dev"
     static let fallbackOriginURL = "https://igsaver-origin.onrender.com"
 
@@ -22,6 +24,8 @@ class APIClient: ObservableObject {
     private static let sessionKeyAccount = "instagram_sessionid"
     private static let sessionStatusDefaultsKey = "ig_cached_session_status"
     private static let savedAccountsDefaultsKey = "ig_saved_login_accounts"
+    private static let storyHistoryDefaultsKey = "ig_story_history_v1"
+    private static let autoSaveStoriesDefaultsKey = "ig_auto_save_viewed_stories"
 
     // Caché en memoria para perfiles (0ms respuesta instantánea al re-visitar)
     private var profileCache: [String: (response: ResolveResponse, timestamp: Date)] = [:]
@@ -43,6 +47,15 @@ class APIClient: ObservableObject {
 
         // Cargar cuentas guardadas
         self.savedAccounts = Self.loadSavedAccounts()
+
+        // Cargar historial de historias y modo guardado automático (activo por defecto)
+        self.storyHistory = Self.loadStoryHistory()
+        if UserDefaults.standard.object(forKey: Self.autoSaveStoriesDefaultsKey) == nil {
+            UserDefaults.standard.set(true, forKey: Self.autoSaveStoriesDefaultsKey)
+            self.autoSaveViewedStories = true
+        } else {
+            self.autoSaveViewedStories = UserDefaults.standard.bool(forKey: Self.autoSaveStoriesDefaultsKey)
+        }
 
         // Cargar inmediatamente la sesión activa para inicio instantáneo (0s espera)
         if let cached = Self.loadCachedSessionStatus(), cached.logged_in {
@@ -917,5 +930,113 @@ class APIClient: ObservableObject {
             sessionid: cleanSid
         )
         return try await login(payload: payload)
+    }
+
+    // MARK: - Historial de Historias Vistas y Descargadas
+    private static func loadStoryHistory() -> [StoryHistoryEntry] {
+        guard let data = UserDefaults.standard.data(forKey: storyHistoryDefaultsKey),
+              let decoded = try? JSONDecoder().decode([StoryHistoryEntry].self, from: data) else {
+            return []
+        }
+        return decoded
+    }
+
+    private func persistStoryHistory() {
+        let trimmed = Array(storyHistory.prefix(300))
+        if trimmed.count != storyHistory.count {
+            storyHistory = trimmed
+        }
+        if let data = try? JSONEncoder().encode(trimmed) {
+            UserDefaults.standard.set(data, forKey: Self.storyHistoryDefaultsKey)
+        }
+    }
+
+    func setAutoSaveViewedStories(_ enabled: Bool) {
+        autoSaveViewedStories = enabled
+        UserDefaults.standard.set(enabled, forKey: Self.autoSaveStoriesDefaultsKey)
+    }
+
+    func storyHistoryForAccount(_ username: String) -> [StoryHistoryEntry] {
+        let target = username.trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: "@", with: "")
+            .lowercased()
+        guard !target.isEmpty else { return [] }
+        return storyHistory.filter { $0.username.lowercased() == target }
+    }
+
+    func recordStoryHistory(
+        item: StoryItem,
+        username: String,
+        profilePic: String = "",
+        sourceType: String = "story",
+        highlightTitle: String = "",
+        highlightId: String = "",
+        action: String
+    ) {
+        let cleanUser = username.trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: "@", with: "")
+        let finalUser = cleanUser.isEmpty ? "usuario" : cleanUser
+        let lowerUser = finalUser.lowercased()
+        let entryId: String
+        if let pk = item.pk, !pk.isEmpty {
+            entryId = "\(lowerUser)::pk::\(pk)"
+        } else if !item.filename.isEmpty {
+            entryId = "\(lowerUser)::fn::\(item.filename)"
+        } else {
+            let cleanUrl = item.url.components(separatedBy: "?").first ?? item.url
+            entryId = "\(lowerUser)::url::\(cleanUrl)"
+        }
+
+        let now = Date()
+        var list = storyHistory
+        let existingIdx = list.firstIndex(where: { $0.id == entryId })
+        let prev = existingIdx != nil ? list.remove(at: existingIdx!) : nil
+
+        let resolvedSource = !sourceType.isEmpty ? sourceType : (prev?.source_type ?? "story")
+        let resolvedHighlightTitle: String
+        if resolvedSource == "highlight" {
+            resolvedHighlightTitle = !highlightTitle.isEmpty ? highlightTitle : (prev?.highlight_title ?? "Destacada")
+        } else {
+            resolvedHighlightTitle = (prev?.source_type == "highlight") ? (prev?.highlight_title ?? "") : ""
+        }
+
+        let entry = StoryHistoryEntry(
+            id: entryId,
+            username: finalUser,
+            profile_pic: !profilePic.isEmpty ? profilePic : (prev?.profile_pic ?? ""),
+            url: item.url,
+            thumbnail: (item.thumbnail?.isEmpty == false) ? item.thumbnail! : item.url,
+            media_type: item.media_type == "video" ? "video" : "photo",
+            filename: item.filename,
+            taken_at: item.taken_at ?? prev?.taken_at ?? "",
+            source_type: !resolvedHighlightTitle.isEmpty ? "highlight" : resolvedSource,
+            highlight_title: resolvedHighlightTitle,
+            highlight_id: !highlightId.isEmpty ? highlightId : (prev?.highlight_id ?? ""),
+            viewed: (prev?.viewed ?? false) || action == "viewed",
+            downloaded: (prev?.downloaded ?? false) || action == "downloaded",
+            viewed_at: action == "viewed" ? now : (prev?.viewed_at ?? now),
+            downloaded_at: action == "downloaded" ? now : prev?.downloaded_at,
+            updated_at: now
+        )
+        list.insert(entry, at: 0)
+        storyHistory = list
+        persistStoryHistory()
+    }
+
+    func removeStoryHistoryEntry(id: String) {
+        storyHistory.removeAll { $0.id == id }
+        persistStoryHistory()
+    }
+
+    func clearStoryHistory(forAccount username: String? = nil) {
+        if let username = username, !username.isEmpty {
+            let target = username.trimmingCharacters(in: .whitespacesAndNewlines)
+                .replacingOccurrences(of: "@", with: "")
+                .lowercased()
+            storyHistory.removeAll { $0.username.lowercased() == target }
+        } else {
+            storyHistory.removeAll()
+        }
+        persistStoryHistory()
     }
 }
