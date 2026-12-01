@@ -250,7 +250,7 @@ struct ContentView: View {
                     filterUsername: histSession.filterUsername,
                     onSelectUsername: { uname in
                         activeStoryHistorySheet = nil
-                        inputText = uname
+                        searchText = uname
                         Task { await handleResolve() }
                     }
                 )
@@ -4062,6 +4062,7 @@ struct StoryHistorySheetView: View {
             ZStack(alignment: .bottomLeading) {
                 SmartThumbnailView(
                     rawURL: entry.thumbnail,
+                    filename: entry.filename,
                     api: api,
                     contentMode: .fill
                 )
