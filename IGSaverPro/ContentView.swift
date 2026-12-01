@@ -4055,148 +4055,9 @@ struct StoryHistorySheetView: View {
     }
 
     private func storyHistoryCard(_ entry: StoryHistoryEntry) -> some View {
-        let isHighlight = entry.source_type == "highlight" && !entry.highlight_title.isEmpty
-        let isDownloading = downloadingIds.contains(entry.id)
-
-        return HStack(spacing: 12) {
-            ZStack(alignment: .bottomLeading) {
-                SmartThumbnailView(
-                    rawURL: entry.thumbnail,
-                    filename: entry.filename,
-                    api: api,
-                    contentMode: .fill
-                )
-                .frame(width: 62, height: 92)
-                .clipped()
-                .cornerRadius(10)
-
-                Text(entry.media_type == "video" ? "▶ Video" : "📷 Foto")
-                    .font(.system(size: 9, weight: .bold))
-                    .foregroundColor(.white)
-                    .padding(.horizontal, 5)
-                    .padding(.vertical, 2)
-                    .background(Color.black.opacity(0.75))
-                    .cornerRadius(5)
-                    .padding(4)
-            }
-            .onTapGesture {
-                openEntryViewer(entry)
-            }
-
-            VStack(alignment: .leading, spacing: 5) {
-                if filterUsername == nil {
-                    Button {
-                        onSelectUsername?(entry.username)
-                    } label: {
-                        Text("@\(entry.username)")
-                            .font(.system(size: 14, weight: .bold))
-                            .foregroundColor(.white)
-                            .lineLimit(1)
-                    }
-                }
-
-                // Origen: de qué destacada era o historia activa
-                Text(isHighlight ? "✨ Destacada: \(entry.highlight_title)" : "⭕ Historia activa")
-                    .font(.system(size: 11, weight: .bold))
-                    .foregroundColor(isHighlight ? Color.yellow : Color.pink.opacity(0.9))
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 3)
-                    .background(isHighlight ? Color.orange.opacity(0.16) : Color.pink.opacity(0.16))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 7)
-                            .stroke(isHighlight ? Color.orange.opacity(0.35) : Color.pink.opacity(0.35), lineWidth: 1)
-                    )
-                    .cornerRadius(7)
-                    .lineLimit(1)
-
-                HStack(spacing: 6) {
-                    if entry.downloaded {
-                        Text("📥 Descargada")
-                            .font(.system(size: 10, weight: .bold))
-                            .foregroundColor(.green)
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 2)
-                            .background(Color.green.opacity(0.18))
-                            .cornerRadius(6)
-                    }
-                    if entry.viewed {
-                        Text("👁️ Vista")
-                            .font(.system(size: 10, weight: .bold))
-                            .foregroundColor(.purple)
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 2)
-                            .background(Color.purple.opacity(0.2))
-                            .cornerRadius(6)
-                    }
-                    Text(relativeTime(entry.downloaded_at ?? entry.viewed_at))
-                        .font(.system(size: 10))
-                        .foregroundColor(.gray)
-                }
-
-                HStack(spacing: 6) {
-                    Button {
-                        openEntryViewer(entry)
-                    } label: {
-                        Text("👁️ Ver")
-                            .font(.system(size: 11, weight: .bold))
-                            .padding(.horizontal, 9)
-                            .padding(.vertical, 6)
-                            .background(Color.white.opacity(0.1))
-                            .foregroundColor(.white)
-                            .cornerRadius(8)
-                    }
-
-                    Button {
-                        guard !isDownloading else { return }
-                        downloadingIds.insert(entry.id)
-                        let storyItem = StoryItem(
-                            pk: nil,
-                            media_type: entry.media_type,
-                            url: entry.url,
-                            thumbnail: entry.thumbnail,
-                            taken_at: entry.taken_at,
-                            filename: entry.filename
-                        )
-                        api.recordStoryHistory(
-                            item: storyItem,
-                            username: entry.username,
-                            profilePic: entry.profile_pic,
-                            sourceType: entry.source_type,
-                            highlightTitle: entry.highlight_title,
-                            highlightId: entry.highlight_id,
-                            action: "downloaded"
-                        )
-                        Task {
-                            await api.saveMediaToPhotos(item: storyItem)
-                            downloadingIds.remove(entry.id)
-                        }
-                    } label: {
-                        HStack(spacing: 4) {
-                            if isDownloading {
-                                ProgressView().scaleEffect(0.65).tint(.pink)
-                            }
-                            Text(entry.downloaded ? "📥 Otra vez" : "📥 Descargar")
-                        }
-                        .font(.system(size: 11, weight: .bold))
-                        .padding(.horizontal, 9)
-                        .padding(.vertical, 6)
-                        .background(Color.pink.opacity(0.22))
-                        .foregroundColor(.pink)
-                        .cornerRadius(8)
-                    }
-
-                    Spacer()
-
-                    Button {
-                        api.removeStoryHistoryEntry(id: entry.id)
-                    } label: {
-                        Image(systemName: "trash")
-                            .font(.system(size: 12))
-                            .foregroundColor(.gray)
-                            .padding(6)
-                    }
-                }
-            }
+        HStack(spacing: 12) {
+            storyHistoryThumb(entry)
+            storyHistoryDetails(entry)
         }
         .padding(10)
         .background(Color.white.opacity(0.05))
@@ -4205,6 +4066,165 @@ struct StoryHistorySheetView: View {
             RoundedRectangle(cornerRadius: 14)
                 .stroke(Color.white.opacity(0.08), lineWidth: 1)
         )
+    }
+
+    private func storyHistoryThumb(_ entry: StoryHistoryEntry) -> some View {
+        ZStack(alignment: .bottomLeading) {
+            SmartThumbnailView(
+                rawURL: entry.thumbnail,
+                filename: entry.filename,
+                api: api,
+                contentMode: .fill
+            )
+            .frame(width: 62, height: 92)
+            .clipped()
+            .cornerRadius(10)
+
+            Text(entry.media_type == "video" ? "▶ Video" : "📷 Foto")
+                .font(.system(size: 9, weight: .bold))
+                .foregroundColor(.white)
+                .padding(.horizontal, 5)
+                .padding(.vertical, 2)
+                .background(Color.black.opacity(0.75))
+                .cornerRadius(5)
+                .padding(4)
+        }
+        .onTapGesture {
+            openEntryViewer(entry)
+        }
+    }
+
+    private func storyHistoryDetails(_ entry: StoryHistoryEntry) -> some View {
+        let isHighlight = entry.source_type == "highlight" && !entry.highlight_title.isEmpty
+        return VStack(alignment: .leading, spacing: 5) {
+            if filterUsername == nil {
+                Button {
+                    onSelectUsername?(entry.username)
+                } label: {
+                    Text("@\(entry.username)")
+                        .font(.system(size: 14, weight: .bold))
+                        .foregroundColor(.white)
+                        .lineLimit(1)
+                }
+            }
+
+            storyHistoryOriginBadge(entry, isHighlight: isHighlight)
+            storyHistoryMetaRow(entry)
+            storyHistoryActionsRow(entry)
+        }
+    }
+
+    private func storyHistoryOriginBadge(_ entry: StoryHistoryEntry, isHighlight: Bool) -> some View {
+        let label = isHighlight ? "✨ Destacada: \(entry.highlight_title)" : "⭕ Historia activa"
+        let fg: Color = isHighlight ? .yellow : Color.pink.opacity(0.9)
+        let bg: Color = isHighlight ? Color.orange.opacity(0.16) : Color.pink.opacity(0.16)
+        let border: Color = isHighlight ? Color.orange.opacity(0.35) : Color.pink.opacity(0.35)
+        return Text(label)
+            .font(.system(size: 11, weight: .bold))
+            .foregroundColor(fg)
+            .padding(.horizontal, 7)
+            .padding(.vertical, 3)
+            .background(bg)
+            .overlay(RoundedRectangle(cornerRadius: 7).stroke(border, lineWidth: 1))
+            .cornerRadius(7)
+            .lineLimit(1)
+    }
+
+    private func storyHistoryMetaRow(_ entry: StoryHistoryEntry) -> some View {
+        HStack(spacing: 6) {
+            if entry.downloaded {
+                Text("📥 Descargada")
+                    .font(.system(size: 10, weight: .bold))
+                    .foregroundColor(.green)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(Color.green.opacity(0.18))
+                    .cornerRadius(6)
+            }
+            if entry.viewed {
+                Text("👁️ Vista")
+                    .font(.system(size: 10, weight: .bold))
+                    .foregroundColor(.purple)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(Color.purple.opacity(0.2))
+                    .cornerRadius(6)
+            }
+            Text(relativeTime(entry.downloaded_at ?? entry.viewed_at))
+                .font(.system(size: 10))
+                .foregroundColor(.gray)
+        }
+    }
+
+    private func storyHistoryActionsRow(_ entry: StoryHistoryEntry) -> some View {
+        let isDownloading = downloadingIds.contains(entry.id)
+        return HStack(spacing: 6) {
+            Button {
+                openEntryViewer(entry)
+            } label: {
+                Text("👁️ Ver")
+                    .font(.system(size: 11, weight: .bold))
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 6)
+                    .background(Color.white.opacity(0.1))
+                    .foregroundColor(.white)
+                    .cornerRadius(8)
+            }
+
+            Button {
+                downloadHistoryEntry(entry)
+            } label: {
+                HStack(spacing: 4) {
+                    if isDownloading {
+                        ProgressView().scaleEffect(0.65).tint(.pink)
+                    }
+                    Text(entry.downloaded ? "📥 Otra vez" : "📥 Descargar")
+                }
+                .font(.system(size: 11, weight: .bold))
+                .padding(.horizontal, 9)
+                .padding(.vertical, 6)
+                .background(Color.pink.opacity(0.22))
+                .foregroundColor(.pink)
+                .cornerRadius(8)
+            }
+
+            Spacer()
+
+            Button {
+                api.removeStoryHistoryEntry(id: entry.id)
+            } label: {
+                Image(systemName: "trash")
+                    .font(.system(size: 12))
+                    .foregroundColor(.gray)
+                    .padding(6)
+            }
+        }
+    }
+
+    private func downloadHistoryEntry(_ entry: StoryHistoryEntry) {
+        guard !downloadingIds.contains(entry.id) else { return }
+        downloadingIds.insert(entry.id)
+        let storyItem = StoryItem(
+            pk: nil,
+            media_type: entry.media_type,
+            url: entry.url,
+            thumbnail: entry.thumbnail,
+            taken_at: entry.taken_at,
+            filename: entry.filename
+        )
+        api.recordStoryHistory(
+            item: storyItem,
+            username: entry.username,
+            profilePic: entry.profile_pic,
+            sourceType: entry.source_type,
+            highlightTitle: entry.highlight_title,
+            highlightId: entry.highlight_id,
+            action: "downloaded"
+        )
+        Task {
+            await api.saveMediaToPhotos(item: storyItem)
+            downloadingIds.remove(entry.id)
+        }
     }
 
     private func openEntryViewer(_ entry: StoryHistoryEntry) {
