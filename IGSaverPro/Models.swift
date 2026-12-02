@@ -158,6 +158,7 @@ struct StoryHistoryEntry: Codable, Identifiable, Equatable {
 struct StoryHistorySheetSession: Identifiable {
     let id = UUID()
     let filterUsername: String?
+    var initialFilter: String = "all"
 }
 
 struct MorePostsResponse: Codable {

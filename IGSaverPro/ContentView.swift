@@ -146,6 +146,9 @@ struct ContentView: View {
                             recentSearchesTrayView
                         }
 
+                        // Conexión directa en inicio: Historias Vistas y Descargadas
+                        homeStoryHistoryTrayView
+
                         if !searchResults.isEmpty {
                             searchResultsList
                         }
@@ -248,6 +251,7 @@ struct ContentView: View {
                 StoryHistorySheetView(
                     api: api,
                     filterUsername: histSession.filterUsername,
+                    initialFilter: histSession.initialFilter,
                     onSelectUsername: { uname in
                         activeStoryHistorySheet = nil
                         searchText = uname
@@ -608,6 +612,153 @@ struct ContentView: View {
         .padding(14)
         .background(Color(red: 0.08, green: 0.08, blue: 0.12))
         .cornerRadius(16)
+    }
+
+    // MARK: - Conexión en Inicio: Historias Vistas y Descargadas
+    private var homeStoryHistoryTrayView: some View {
+        let all = api.storyHistory
+        let dlCount = all.filter { $0.downloaded }.count
+        let vwCount = all.filter { $0.viewed }.count
+
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                HStack(spacing: 6) {
+                    Image(systemName: "clock.arrow.circlepath")
+                        .foregroundColor(.purple)
+                        .font(.system(size: 12, weight: .bold))
+                    Text("HISTORIAS VISTAS Y DESCARGADAS")
+                        .font(.system(size: 11, weight: .bold))
+                        .foregroundColor(Color(red: 0.91, green: 0.84, blue: 1.0))
+                }
+                Spacer()
+                Button {
+                    activeStoryHistorySheet = StoryHistorySheetSession(filterUsername: nil, initialFilter: "all")
+                } label: {
+                    Text("Ver todas →")
+                        .font(.system(size: 11, weight: .bold))
+                        .foregroundColor(.white)
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 4)
+                        .background(Color.purple.opacity(0.28))
+                        .clipShape(Capsule())
+                }
+            }
+
+            HStack(spacing: 7) {
+                homeHistoryFilterChip(title: "Todas (\(all.count))", color: .white, bg: Color.white.opacity(0.08), filter: "all")
+                homeHistoryFilterChip(title: "📥 Descargadas (\(dlCount))", color: .green, bg: Color.green.opacity(0.15), filter: "downloaded")
+                homeHistoryFilterChip(title: "👁️ Vistas (\(vwCount))", color: .purple, bg: Color.purple.opacity(0.18), filter: "viewed")
+            }
+
+            if all.isEmpty {
+                Button {
+                    activeStoryHistorySheet = StoryHistorySheetSession(filterUsername: nil, initialFilter: "all")
+                } label: {
+                    HStack(spacing: 8) {
+                        Image(systemName: api.autoSaveViewedStories ? "tray.and.arrow.down.fill" : "clock")
+                            .foregroundColor(api.autoSaveViewedStories ? .green : .gray)
+                        Text(api.autoSaveViewedStories
+                             ? "Modo guardado activo: al ver cualquier historia o destacada aparecerá aquí."
+                             : "Toca aquí para ver el historial de historias.")
+                            .font(.system(size: 11))
+                            .foregroundColor(.gray)
+                            .multilineTextAlignment(.leading)
+                        Spacer()
+                    }
+                    .padding(10)
+                    .background(Color.white.opacity(0.04))
+                    .cornerRadius(10)
+                }
+            } else {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 10) {
+                        ForEach(Array(all.prefix(20))) { entry in
+                            homeStoryHistoryCard(entry)
+                        }
+                    }
+                }
+            }
+        }
+        .padding(14)
+        .background(Color(red: 0.08, green: 0.08, blue: 0.13))
+        .cornerRadius(16)
+        .overlay(
+            RoundedRectangle(cornerRadius: 16)
+                .stroke(Color.purple.opacity(0.28), lineWidth: 1)
+        )
+    }
+
+    private func homeHistoryFilterChip(title: String, color: Color, bg: Color, filter: String) -> some View {
+        Button {
+            activeStoryHistorySheet = StoryHistorySheetSession(filterUsername: nil, initialFilter: filter)
+        } label: {
+            Text(title)
+                .font(.system(size: 10.5, weight: .bold))
+                .lineLimit(1)
+                .minimumScaleFactor(0.8)
+                .foregroundColor(color)
+                .padding(.horizontal, 9)
+                .padding(.vertical, 5)
+                .background(bg)
+                .clipShape(Capsule())
+        }
+    }
+
+    private func homeStoryHistoryCard(_ entry: StoryHistoryEntry) -> some View {
+        let isHl = entry.source_type == "highlight" && !entry.highlight_title.isEmpty
+        return Button {
+            let storyItem = StoryItem(
+                pk: nil,
+                media_type: entry.media_type,
+                url: entry.url,
+                thumbnail: entry.thumbnail,
+                taken_at: entry.taken_at,
+                filename: entry.filename
+            )
+            let title = isHl ? "✨ \(entry.highlight_title) (@\(entry.username))" : "@\(entry.username) · Historia"
+            activeStorySession = StoryViewerSession(
+                items: [storyItem],
+                initialIndex: 0,
+                title: title,
+                username: entry.username,
+                profilePic: entry.profile_pic,
+                sourceType: entry.source_type,
+                highlightTitle: entry.highlight_title,
+                highlightId: entry.highlight_id
+            )
+        } label: {
+            VStack(alignment: .leading, spacing: 4) {
+                ZStack(alignment: .topTrailing) {
+                    SmartThumbnailView(
+                        rawURL: entry.thumbnail,
+                        filename: entry.filename,
+                        api: api,
+                        contentMode: .fill
+                    )
+                    .frame(width: 92, height: 118)
+                    .clipped()
+                    .cornerRadius(10)
+
+                    Text(entry.downloaded ? "📥" : "👁️")
+                        .font(.system(size: 10))
+                        .padding(4)
+                        .background(Color.black.opacity(0.72))
+                        .cornerRadius(6)
+                        .padding(4)
+                }
+
+                Text("@\(entry.username)")
+                    .font(.system(size: 10.5, weight: .bold))
+                    .foregroundColor(.white)
+                    .lineLimit(1)
+
+                Text(isHl ? "✨ \(entry.highlight_title)" : "⭕ Activa")
+                    .font(.system(size: 9.5, weight: .semibold))
+                    .foregroundColor(isHl ? .yellow : .pink)
+                    .lineLimit(1)
+            }
+            .frame(width: 92)
+        }
     }
 
     // MARK: - Search Results
@@ -3853,9 +4004,23 @@ struct StoryHistorySheetView: View {
     @Environment(\.dismiss) private var dismiss
     @ObservedObject var api: APIClient
     let filterUsername: String?
+    var initialFilter: String = "all"
     var onSelectUsername: ((String) -> Void)? = nil
 
-    @State private var filterMode: String = "all" // all | downloaded | viewed
+    @State private var filterMode: String
+
+    init(
+        api: APIClient,
+        filterUsername: String?,
+        initialFilter: String = "all",
+        onSelectUsername: ((String) -> Void)? = nil
+    ) {
+        self._api = ObservedObject(wrappedValue: api)
+        self.filterUsername = filterUsername
+        self.initialFilter = initialFilter
+        self.onSelectUsername = onSelectUsername
+        self._filterMode = State(initialValue: initialFilter)
+    }
     @State private var searchQuery: String = ""
     @State private var innerStorySession: StoryViewerSession?
     @State private var downloadingIds: Set<String> = []
