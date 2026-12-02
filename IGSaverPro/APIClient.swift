@@ -56,6 +56,7 @@ class APIClient: ObservableObject {
         } else {
             self.autoSaveViewedStories = UserDefaults.standard.bool(forKey: Self.autoSaveStoriesDefaultsKey)
         }
+        Task { await self.syncStoryHistoryWithServer() }
 
         // Cargar inmediatamente la sesión activa para inicio instantáneo (0s espera)
         if let cached = Self.loadCachedSessionStatus(), cached.logged_in {
@@ -1021,11 +1022,30 @@ class APIClient: ObservableObject {
         list.insert(entry, at: 0)
         storyHistory = list
         persistStoryHistory()
+        Task { await self.pushStoryHistoryEvent(action: "upsert", entry: entry) }
+    }
+
+    func storyMatchStatus(for item: StoryItem, username: String) -> (viewed: Bool, downloaded: Bool)? {
+        let lowerUser = username.trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: "@", with: "")
+            .lowercased()
+        let entryId: String
+        if let pk = item.pk, !pk.isEmpty {
+            entryId = "\(lowerUser)::pk::\(pk)"
+        } else if !item.filename.isEmpty {
+            entryId = "\(lowerUser)::fn::\(item.filename)"
+        } else {
+            let cleanUrl = item.url.components(separatedBy: "?").first ?? item.url
+            entryId = "\(lowerUser)::url::\(cleanUrl)"
+        }
+        guard let found = storyHistory.first(where: { $0.id == entryId }) else { return nil }
+        return (found.viewed, found.downloaded)
     }
 
     func removeStoryHistoryEntry(id: String) {
         storyHistory.removeAll { $0.id == id }
         persistStoryHistory()
+        Task { await self.pushStoryHistoryEvent(action: "delete", deleteId: id) }
     }
 
     func clearStoryHistory(forAccount username: String? = nil) {
@@ -1038,5 +1058,132 @@ class APIClient: ObservableObject {
             storyHistory.removeAll()
         }
         persistStoryHistory()
+        Task { await self.pushStoryHistoryEvent(action: "clear", clearUsername: username) }
+    }
+
+    private struct ServerStoryHistoryRecord: Codable {
+        let id: String
+        let username: String
+        let profile_pic: String
+        let url: String
+        let thumbnail: String
+        let media_type: String
+        let filename: String
+        let taken_at: String
+        let source_type: String
+        let highlight_title: String
+        let highlight_id: String
+        let viewed: Bool
+        let downloaded: Bool
+        let viewed_at: Double
+        let downloaded_at: Double
+        let updated_at: Double
+
+        init(from entry: StoryHistoryEntry) {
+            self.id = entry.id
+            self.username = entry.username
+            self.profile_pic = entry.profile_pic
+            self.url = entry.url
+            self.thumbnail = entry.thumbnail
+            self.media_type = entry.media_type
+            self.filename = entry.filename
+            self.taken_at = entry.taken_at
+            self.source_type = entry.source_type
+            self.highlight_title = entry.highlight_title
+            self.highlight_id = entry.highlight_id
+            self.viewed = entry.viewed
+            self.downloaded = entry.downloaded
+            self.viewed_at = entry.viewed_at.timeIntervalSince1970 * 1000.0
+            self.downloaded_at = (entry.downloaded_at?.timeIntervalSince1970 ?? 0) * 1000.0
+            self.updated_at = entry.updated_at.timeIntervalSince1970 * 1000.0
+        }
+
+        func toLocalEntry() -> StoryHistoryEntry {
+            StoryHistoryEntry(
+                id: id,
+                username: username,
+                profile_pic: profile_pic,
+                url: url,
+                thumbnail: thumbnail,
+                media_type: media_type,
+                filename: filename,
+                taken_at: taken_at,
+                source_type: source_type,
+                highlight_title: highlight_title,
+                highlight_id: highlight_id,
+                viewed: viewed,
+                downloaded: downloaded,
+                viewed_at: Date(timeIntervalSince1970: viewed_at / 1000.0),
+                downloaded_at: downloaded_at > 0 ? Date(timeIntervalSince1970: downloaded_at / 1000.0) : nil,
+                updated_at: Date(timeIntervalSince1970: updated_at / 1000.0)
+            )
+        }
+    }
+
+    private struct ServerStoryHistoryResponse: Codable {
+        let status: String
+        let count: Int?
+        let items: [ServerStoryHistoryRecord]
+    }
+
+    func syncStoryHistoryWithServer() async {
+        guard let url = URL(string: "\(serverURL)/api/story-history") else { return }
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        let payload: [String: Any] = [
+            "action": "sync",
+            "items": storyHistory.map { rec -> [String: Any] in
+                let s = ServerStoryHistoryRecord(from: rec)
+                return [
+                    "id": s.id, "username": s.username, "profile_pic": s.profile_pic,
+                    "url": s.url, "thumbnail": s.thumbnail, "media_type": s.media_type,
+                    "filename": s.filename, "taken_at": s.taken_at, "source_type": s.source_type,
+                    "highlight_title": s.highlight_title, "highlight_id": s.highlight_id,
+                    "viewed": s.viewed, "downloaded": s.downloaded,
+                    "viewed_at": s.viewed_at, "downloaded_at": s.downloaded_at, "updated_at": s.updated_at
+                ]
+            }
+        ]
+        guard let body = try? JSONSerialization.data(withJSONObject: payload) else { return }
+        req.httpBody = body
+        if let (data, _) = try? await requestData(for: req),
+           let decoded = try? JSONDecoder().decode(ServerStoryHistoryResponse.self, from: data) {
+            self.storyHistory = decoded.items.map { $0.toLocalEntry() }
+            self.persistStoryHistory()
+        }
+    }
+
+    private func pushStoryHistoryEvent(
+        action: String,
+        entry: StoryHistoryEntry? = nil,
+        deleteId: String? = nil,
+        clearUsername: String? = nil
+    ) async {
+        guard let url = URL(string: "\(serverURL)/api/story-history") else { return }
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        var payload: [String: Any] = ["action": action]
+        if let entry = entry {
+            let s = ServerStoryHistoryRecord(from: entry)
+            payload["item"] = [
+                "id": s.id, "username": s.username, "profile_pic": s.profile_pic,
+                "url": s.url, "thumbnail": s.thumbnail, "media_type": s.media_type,
+                "filename": s.filename, "taken_at": s.taken_at, "source_type": s.source_type,
+                "highlight_title": s.highlight_title, "highlight_id": s.highlight_id,
+                "viewed": s.viewed, "downloaded": s.downloaded,
+                "viewed_at": s.viewed_at, "downloaded_at": s.downloaded_at, "updated_at": s.updated_at
+            ]
+        }
+        if let deleteId = deleteId { payload["id"] = deleteId }
+        if let clearUsername = clearUsername { payload["username"] = clearUsername }
+        guard let body = try? JSONSerialization.data(withJSONObject: payload) else { return }
+        req.httpBody = body
+        if let (data, _) = try? await requestData(for: req),
+           let decoded = try? JSONDecoder().decode(ServerStoryHistoryResponse.self, from: data) {
+            self.storyHistory = decoded.items.map { $0.toLocalEntry() }
+            self.persistStoryHistory()
+        }
     }
 }

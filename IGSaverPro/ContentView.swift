@@ -1640,6 +1640,14 @@ struct HighlightExplorerSheetView: View {
                                         Text(item.media_type == "video" ? "▶ Video" : "📷 Foto")
                                             .font(.system(size: 11, weight: .medium))
                                             .foregroundColor(.gray)
+                                        if let match = api.storyMatchStatus(for: item, username: highlight.username) {
+                                            Text(match.downloaded ? "📥" : "👁️")
+                                                .font(.system(size: 10, weight: .bold))
+                                                .padding(.horizontal, 5)
+                                                .padding(.vertical, 2)
+                                                .background(match.downloaded ? Color.green.opacity(0.22) : Color.purple.opacity(0.24))
+                                                .cornerRadius(5)
+                                        }
                                         Spacer()
                                         Button {
                                             api.recordStoryHistory(
