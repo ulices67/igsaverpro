@@ -586,7 +586,14 @@ class APIClient: ObservableObject {
     }
 
     func searchAccounts(query: String) async throws -> [SearchUser] {
-        try await executeSearch(query: query)
+        do {
+            return try await executeSearch(query: query)
+        } catch {
+            if let direct = try? await directSearchAccountsFromDevice(query: query), !direct.isEmpty {
+                return direct
+            }
+            throw error
+        }
     }
 
     private func executeSearch(query: String) async throws -> [SearchUser] {
@@ -624,7 +631,16 @@ class APIClient: ObservableObject {
     }
 
     func resolve(input: String, userId: String? = nil, forceRefresh: Bool = false) async throws -> ResolveResponse {
-        try await executeResolve(input: input, userId: userId, forceRefresh: forceRefresh)
+        do {
+            return try await executeResolve(input: input, userId: userId, forceRefresh: forceRefresh)
+        } catch {
+            if let uname = extractUsernameForDirectFallback(input),
+               let direct = try? await directResolveProfileFromDevice(username: uname) {
+                setCachedProfile(for: input, response: direct)
+                return direct
+            }
+            throw error
+        }
     }
 
     private func executeResolve(input: String, userId: String? = nil, forceRefresh: Bool = false) async throws -> ResolveResponse {
@@ -658,7 +674,14 @@ class APIClient: ObservableObject {
     }
 
     func fetchHighlight(pk: String) async throws -> HighlightDetailResponse {
-        try await executeFetchHighlight(pk: pk)
+        do {
+            return try await executeFetchHighlight(pk: pk)
+        } catch {
+            if let direct = try? await directFetchHighlightFromDevice(pk: pk) {
+                return direct
+            }
+            throw error
+        }
     }
 
     private func executeFetchHighlight(pk: String) async throws -> HighlightDetailResponse {
@@ -1184,6 +1207,232 @@ class APIClient: ObservableObject {
            let decoded = try? JSONDecoder().decode(ServerStoryHistoryResponse.self, from: data) {
             self.storyHistory = decoded.items.map { $0.toLocalEntry() }
             self.persistStoryHistory()
+        }
+    }
+
+    // MARK: - Fallback Directo desde el iPhone (Evita bloqueo de IP de Render)
+    private func directInstagramRequest(url: URL) -> URLRequest {
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 20
+        req.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1", forHTTPHeaderField: "User-Agent")
+        req.setValue("936619743392459", forHTTPHeaderField: "X-IG-App-ID")
+        req.setValue("XMLHttpRequest", forHTTPHeaderField: "X-Requested-With")
+        req.setValue("https://www.instagram.com/", forHTTPHeaderField: "Referer")
+        if let sid = Self.loadSavedSessionId(), !sid.isEmpty {
+            req.setValue("sessionid=\(sid)", forHTTPHeaderField: "Cookie")
+        }
+        return req
+    }
+
+    private func extractUsernameForDirectFallback(_ input: String) -> String? {
+        let trimmed = input.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        if trimmed.contains("/p/") || trimmed.contains("/reel/") || trimmed.contains("/tv/") || trimmed.contains("/stories/") {
+            return nil
+        }
+        if let url = URL(string: trimmed), let host = url.host, host.contains("instagram.com") {
+            let parts = url.pathComponents.filter { $0 != "/" }
+            return parts.first?.replacingOccurrences(of: "@", with: "")
+        }
+        let clean = trimmed.replacingOccurrences(of: "@", with: "")
+        return clean.contains(" ") ? nil : clean
+    }
+
+    private func directSearchAccountsFromDevice(query: String) async throws -> [SearchUser] {
+        let clean = query.trimmingCharacters(in: .whitespacesAndNewlines).replacingOccurrences(of: "@", with: "")
+        guard !clean.isEmpty,
+              var comps = URLComponents(string: "https://www.instagram.com/api/v1/web/search/topsearch/") else { return [] }
+        comps.queryItems = [
+            URLQueryItem(name: "context", value: "blended"),
+            URLQueryItem(name: "query", value: clean),
+            URLQueryItem(name: "include_reel", value: "true")
+        ]
+        guard let url = comps.url else { return [] }
+        let (data, resp) = try await URLSession.shared.data(for: directInstagramRequest(url: url))
+        guard let http = resp as? HTTPURLResponse, http.statusCode == 200,
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let usersArr = json["users"] as? [[String: Any]] else { return [] }
+        return usersArr.compactMap { entry in
+            guard let u = entry["user"] as? [String: Any],
+                  let username = u["username"] as? String else { return nil }
+            let pk = String(describing: u["pk"] ?? "")
+            let fullName = (u["full_name"] as? String) ?? ""
+            let pic = (u["profile_pic_url"] as? String) ?? ""
+            let isPrivate = (u["is_private"] as? Bool) ?? false
+            let isVerified = (u["is_verified"] as? Bool) ?? false
+            let latestReel = (u["latest_reel_media"] as? Int) ?? 0
+            return SearchUser(
+                pk: pk,
+                username: username,
+                full_name: fullName,
+                profile_pic_url: pic,
+                is_private: isPrivate,
+                is_verified: isVerified,
+                has_stories: latestReel > 0,
+                following: false
+            )
+        }
+    }
+
+    private func directResolveProfileFromDevice(username: String) async throws -> ResolveResponse {
+        let clean = username.trimmingCharacters(in: .whitespacesAndNewlines).replacingOccurrences(of: "@", with: "")
+        guard var comps = URLComponents(string: "https://www.instagram.com/api/v1/users/web_profile_info/") else {
+            throw URLError(.badURL)
+        }
+        comps.queryItems = [URLQueryItem(name: "username", value: clean)]
+        guard let url = comps.url else { throw URLError(.badURL) }
+
+        let (data, resp) = try await URLSession.shared.data(for: directInstagramRequest(url: url))
+        guard let http = resp as? HTTPURLResponse, http.statusCode == 200,
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let dataDict = json["data"] as? [String: Any],
+              let u = dataDict["user"] as? [String: Any],
+              let pk = u["id"] as? String else {
+            throw URLError(.badServerResponse)
+        }
+
+        let uname = (u["username"] as? String) ?? clean
+        let fullName = (u["full_name"] as? String) ?? uname
+        let bio = (u["biography"] as? String) ?? ""
+        let hdPic = (u["profile_pic_url_hd"] as? String) ?? (u["profile_pic_url"] as? String) ?? ""
+        let isPrivate = (u["is_private"] as? Bool) ?? false
+        let isVerified = (u["is_verified"] as? Bool) ?? false
+        let mediaConn = u["edge_owner_to_timeline_media"] as? [String: Any]
+        let mediaCount = (mediaConn?["count"] as? Int) ?? 0
+        let followerCount = ((u["edge_followed_by"] as? [String: Any])?["count"] as? Int) ?? 0
+        let followingCount = ((u["edge_follow"] as? [String: Any])?["count"] as? Int) ?? 0
+
+        let edges = (mediaConn?["edges"] as? [[String: Any]]) ?? []
+        let posts: [PostItem] = edges.prefix(9).compactMap { edge in
+            guard let node = edge["node"] as? [String: Any],
+                  let postId = node["id"] as? String,
+                  let shortcode = node["shortcode"] as? String else { return nil }
+            let isVideo = (node["is_video"] as? Bool) ?? false
+            let thumb = (node["display_url"] as? String) ?? ""
+            let vidUrl = (node["video_url"] as? String) ?? thumb
+            let item = StoryItem(
+                pk: postId,
+                media_type: isVideo ? "video" : "photo",
+                url: isVideo ? vidUrl : thumb,
+                thumbnail: thumb,
+                taken_at: nil,
+                filename: "\(uname)_\(shortcode).\(isVideo ? "mp4" : "jpg")"
+            )
+            return PostItem(
+                pk: postId,
+                code: shortcode,
+                media_type: isVideo ? "video" : "photo",
+                thumbnail: thumb,
+                caption: "",
+                like_count: ((node["edge_liked_by"] as? [String: Any])?["count"] as? Int) ?? 0,
+                comment_count: ((node["edge_media_to_comment"] as? [String: Any])?["count"] as? Int) ?? 0,
+                taken_at: "",
+                items: [item]
+            )
+        }
+
+        async let storiesTask = directFetchActiveStoriesFromDevice(userId: pk, username: uname)
+        async let highlightsTask = directFetchHighlightsTrayFromDevice(userId: pk, defaultCover: hdPic)
+        let (stories, highlights) = await (storiesTask, highlightsTask)
+
+        let profileUser = ProfileUser(
+            pk: pk,
+            username: uname,
+            full_name: fullName,
+            biography: bio,
+            profile_pic_hd: hdPic,
+            is_private: isPrivate,
+            is_verified: isVerified,
+            media_count: mediaCount,
+            follower_count: followerCount,
+            following_count: followingCount
+        )
+        return ResolveResponse(
+            status: "ok",
+            type: "profile",
+            user: profileUser,
+            stories: stories,
+            highlights: highlights,
+            posts: posts,
+            next_cursor: "",
+            username: uname,
+            count: 1,
+            items: [StoryItem(pk: pk, media_type: "photo", url: hdPic, thumbnail: hdPic, taken_at: nil, filename: "\(uname)_profile_hd.jpg")]
+        )
+    }
+
+    private func directFetchActiveStoriesFromDevice(userId: String, username: String) async -> [StoryItem] {
+        guard let url = URL(string: "https://www.instagram.com/api/v1/feed/reels_media/?reel_ids=\(userId)") else { return [] }
+        guard let (data, resp) = try? await URLSession.shared.data(for: directInstagramRequest(url: url)),
+              let http = resp as? HTTPURLResponse, http.statusCode == 200,
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let reels = json["reels"] as? [String: Any],
+              let reel = reels[userId] as? [String: Any],
+              let rawItems = reel["items"] as? [[String: Any]] else { return [] }
+        return parseDirectReelItems(rawItems, username: username, prefix: "story")
+    }
+
+    private func directFetchHighlightsTrayFromDevice(userId: String, defaultCover: String) async -> [HighlightTrayItem] {
+        guard let url = URL(string: "https://www.instagram.com/api/v1/highlights/\(userId)/highlights_tray/") else { return [] }
+        guard let (data, resp) = try? await URLSession.shared.data(for: directInstagramRequest(url: url)),
+              let http = resp as? HTTPURLResponse, http.statusCode == 200,
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let tray = json["tray"] as? [[String: Any]] else { return [] }
+        return tray.compactMap { h in
+            let rawId = String(describing: h["id"] ?? "")
+            let pk = rawId.replacingOccurrences(of: "highlight:", with: "")
+            guard !pk.isEmpty else { return nil }
+            let title = (h["title"] as? String) ?? "Destacada"
+            let cover = ((h["cover_media"] as? [String: Any])?["cropped_image_version"] as? [String: Any])?["url"] as? String ?? defaultCover
+            let count = (h["media_count"] as? Int) ?? 0
+            return HighlightTrayItem(pk: pk, title: title, cover_url: cover, media_count: count)
+        }
+    }
+
+    private func directFetchHighlightFromDevice(pk: String) async throws -> HighlightDetailResponse {
+        let cleanPK = pk.filter(\.isNumber)
+        guard !cleanPK.isEmpty,
+              let url = URL(string: "https://www.instagram.com/api/v1/feed/reels_media/?reel_ids=highlight%3A\(cleanPK)") else {
+            throw URLError(.badURL)
+        }
+        let (data, resp) = try await URLSession.shared.data(for: directInstagramRequest(url: url))
+        guard let http = resp as? HTTPURLResponse, http.statusCode == 200,
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let reels = json["reels"] as? [String: Any],
+              let reel = (reels["highlight:\(cleanPK)"] as? [String: Any]) ?? (reels.values.first as? [String: Any]),
+              let rawItems = reel["items"] as? [[String: Any]] else {
+            throw URLError(.badServerResponse)
+        }
+        let uname = ((reel["user"] as? [String: Any])?["username"] as? String) ?? "user"
+        let title = (reel["title"] as? String) ?? "Destacada"
+        let items = parseDirectReelItems(rawItems, username: uname, prefix: "highlight_\(cleanPK)")
+        return HighlightDetailResponse(status: "ok", pk: cleanPK, title: title, username: uname, count: items.count, items: items)
+    }
+
+    private func parseDirectReelItems(_ rawItems: [[String: Any]], username: String, prefix: String) -> [StoryItem] {
+        return rawItems.compactMap { item in
+            let pk = String(describing: item["pk"] ?? item["id"] ?? UUID().uuidString).components(separatedBy: "_").first ?? ""
+            let mediaType = (item["media_type"] as? Int) ?? 1
+            let isVideo = (mediaType == 2)
+            var mediaURL = ""
+            if isVideo, let vids = item["video_versions"] as? [[String: Any]], let best = vids.first {
+                mediaURL = (best["url"] as? String) ?? ""
+            }
+            var thumbURL = ""
+            if let imgs = (item["image_versions2"] as? [String: Any])?["candidates"] as? [[String: Any]], let bestImg = imgs.first {
+                thumbURL = (bestImg["url"] as? String) ?? ""
+            }
+            if mediaURL.isEmpty { mediaURL = thumbURL }
+            guard !mediaURL.isEmpty else { return nil }
+            let ext = isVideo ? "mp4" : "jpg"
+            return StoryItem(
+                pk: pk,
+                media_type: isVideo ? "video" : "photo",
+                url: mediaURL,
+                thumbnail: thumbURL.isEmpty ? mediaURL : thumbURL,
+                taken_at: nil,
+                filename: "\(username)_\(prefix)_\(pk).\(ext)"
+            )
         }
     }
 }
