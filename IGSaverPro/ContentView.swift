@@ -3675,6 +3675,21 @@ struct SettingsSheetView: View {
                                 .foregroundColor(Color(red: 0.91, green: 0.84, blue: 1.0))
                                 .cornerRadius(12)
                             }
+
+                            Button {
+                                api.clearAllCaches()
+                            } label: {
+                                HStack {
+                                    Image(systemName: "trash.circle.fill")
+                                    Text("Borrar caché de perfiles y red")
+                                }
+                                .font(.system(size: 13, weight: .semibold))
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 10)
+                                .background(Color.red.opacity(0.16))
+                                .foregroundColor(.red)
+                                .cornerRadius(12)
+                            }
                         }
                         .padding(16)
                         .background(Color.white.opacity(0.05))

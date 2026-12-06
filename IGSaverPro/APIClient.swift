@@ -630,6 +630,12 @@ class APIClient: ObservableObject {
         profileCache[key] = (response, Date())
     }
 
+    func clearAllCaches() {
+        profileCache.removeAll()
+        URLCache.shared.removeAllCachedResponses()
+        toastMessage = "✅ Caché borrada correctamente."
+    }
+
     func resolve(input: String, userId: String? = nil, forceRefresh: Bool = false) async throws -> ResolveResponse {
         do {
             return try await executeResolve(input: input, userId: userId, forceRefresh: forceRefresh)
@@ -1217,9 +1223,15 @@ class APIClient: ObservableObject {
         req.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1", forHTTPHeaderField: "User-Agent")
         req.setValue("936619743392459", forHTTPHeaderField: "X-IG-App-ID")
         req.setValue("XMLHttpRequest", forHTTPHeaderField: "X-Requested-With")
+        req.setValue("0", forHTTPHeaderField: "X-IG-WWW-Claim")
+        req.setValue("https://www.instagram.com", forHTTPHeaderField: "Origin")
         req.setValue("https://www.instagram.com/", forHTTPHeaderField: "Referer")
         if let sid = Self.loadSavedSessionId(), !sid.isEmpty {
-            req.setValue("sessionid=\(sid)", forHTTPHeaderField: "Cookie")
+            var cookieParts = ["sessionid=\(sid)"]
+            if let uid = Self.extractUserId(fromSessionId: sid), !uid.isEmpty {
+                cookieParts.append("ds_user_id=\(uid)")
+            }
+            req.setValue(cookieParts.joined(separator: "; "), forHTTPHeaderField: "Cookie")
         }
         return req
     }
