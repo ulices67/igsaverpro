@@ -2322,7 +2322,7 @@ struct InstagramWebView: UIViewRepresentable {
 
     func makeUIView(context: Context) -> WKWebView {
         let configuration = WKWebViewConfiguration()
-        configuration.websiteDataStore = WKWebsiteDataStore.nonPersistent()
+        configuration.websiteDataStore = WKWebsiteDataStore.default()
 
         let webView = WKWebView(frame: .zero, configuration: configuration)
         webView.customUserAgent = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1"
@@ -2437,6 +2437,7 @@ struct InstagramWebView: UIViewRepresentable {
                 if let sid = foundSessionId, sid.count > 10, (foundUserId != nil || sid.contains("%3A") || sid.contains(":")) {
                     self.captured = true
                     DispatchQueue.main.async {
+                        APIClient.saveInstagramWebCookies(cookies)
                         self.parent.onSessionCaptured?(sid)
                     }
                 }
@@ -3639,6 +3640,49 @@ struct SettingsSheetView: View {
                         .overlay(
                             RoundedRectangle(cornerRadius: 16)
                                 .stroke(Color.white.opacity(0.09), lineWidth: 1)
+                        )
+
+                        VStack(alignment: .leading, spacing: 14) {
+                            Label("Conexión con tu Propia IP", systemImage: "iphone.radiowaves.left.and.right")
+                                .font(.system(size: 14, weight: .bold))
+                                .foregroundColor(.white)
+
+                            Toggle(isOn: Binding(
+                                get: { api.useLocalIPDirectMode },
+                                set: { api.setLocalIPDirectMode($0) }
+                            )) {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text("Conectar desde mi propia IP")
+                                        .font(.system(size: 14, weight: .semibold))
+                                        .foregroundColor(.white)
+                                    Text("Usa la IP y cookies de tu iPhone para evitar alertas de login en otro lugar y mantener tu sesión activa")
+                                        .font(.system(size: 11))
+                                        .foregroundColor(.gray)
+                                }
+                            }
+                            .tint(.green)
+
+                            Button {
+                                Task { _ = await api.relinkSessionSilentlyFromDevice(showToast: true) }
+                            } label: {
+                                HStack {
+                                    Image(systemName: "arrow.triangle.2.circlepath")
+                                    Text("Re-vincular sesión sin contraseña")
+                                }
+                                .font(.system(size: 13, weight: .semibold))
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 10)
+                                .background(Color.green.opacity(0.18))
+                                .foregroundColor(.green)
+                                .cornerRadius(12)
+                            }
+                        }
+                        .padding(16)
+                        .background(Color.white.opacity(0.05))
+                        .cornerRadius(16)
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 16)
+                                .stroke(Color.green.opacity(0.25), lineWidth: 1)
                         )
 
                         VStack(alignment: .leading, spacing: 14) {

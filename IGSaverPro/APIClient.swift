@@ -4,6 +4,7 @@ import Photos
 import Security
 import Combine
 import CryptoKit
+import WebKit
 
 @MainActor
 class APIClient: ObservableObject {
@@ -17,6 +18,7 @@ class APIClient: ObservableObject {
     @Published var savedAccounts: [SavedLoginAccount] = []
     @Published var storyHistory: [StoryHistoryEntry] = []
     @Published var autoSaveViewedStories: Bool = true
+    @Published var useLocalIPDirectMode: Bool = true
     static let cloudWorkerURL = "https://igsaver-cloud.societext.workers.dev"
     static let fallbackOriginURL = "https://igsaver-origin.onrender.com"
 
@@ -26,6 +28,8 @@ class APIClient: ObservableObject {
     private static let savedAccountsDefaultsKey = "ig_saved_login_accounts"
     private static let storyHistoryDefaultsKey = "ig_story_history_v1"
     private static let autoSaveStoriesDefaultsKey = "ig_auto_save_viewed_stories"
+    private static let localIPModeDefaultsKey = "ig_use_local_ip_direct_mode"
+    private static let webCookiesDefaultsKey = "ig_web_cookies_jar_v1"
 
     // Caché en memoria para perfiles (0ms respuesta instantánea al re-visitar)
     private var profileCache: [String: (response: ResolveResponse, timestamp: Date)] = [:]
@@ -56,7 +60,16 @@ class APIClient: ObservableObject {
         } else {
             self.autoSaveViewedStories = UserDefaults.standard.bool(forKey: Self.autoSaveStoriesDefaultsKey)
         }
-        Task { await self.syncStoryHistoryWithServer() }
+        if UserDefaults.standard.object(forKey: Self.localIPModeDefaultsKey) == nil {
+            UserDefaults.standard.set(true, forKey: Self.localIPModeDefaultsKey)
+            self.useLocalIPDirectMode = true
+        } else {
+            self.useLocalIPDirectMode = UserDefaults.standard.bool(forKey: Self.localIPModeDefaultsKey)
+        }
+        Task {
+            _ = await self.relinkSessionSilentlyFromDevice(showToast: false)
+            await self.syncStoryHistoryWithServer()
+        }
 
         // Cargar inmediatamente la sesión activa para inicio instantáneo (0s espera)
         if let cached = Self.loadCachedSessionStatus(), cached.logged_in {
@@ -356,15 +369,23 @@ class APIClient: ObservableObject {
         authenticated.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         let reqPath = authenticated.url?.path ?? ""
         let isAuthMutation = reqPath.hasSuffix("/api/login") || reqPath.hasSuffix("/api/logout")
+        let isHistorySync = reqPath.hasSuffix("/api/story-history")
         if !isAuthMutation, let sid = Self.loadSavedSessionId(), !sid.isEmpty {
-            authenticated.setValue(sid, forHTTPHeaderField: "X-Instagram-Session")
-            if let originalURL = authenticated.url,
-               var comps = URLComponents(url: originalURL, resolvingAgainstBaseURL: false) {
-                var items = comps.queryItems ?? []
-                if !items.contains(where: { $0.name == "sessionid" }) {
-                    items.append(URLQueryItem(name: "sessionid", value: sid))
-                    comps.queryItems = items
-                    authenticated.url = comps.url
+            if useLocalIPDirectMode && isHistorySync {
+                // Solo enviamos el ID numérico para correspondencia del historial, nunca la cookie secreta sessionid
+                if let uid = Self.extractUserId(fromSessionId: sid), !uid.isEmpty {
+                    authenticated.setValue(uid, forHTTPHeaderField: "X-Instagram-Session")
+                }
+            } else if !useLocalIPDirectMode {
+                authenticated.setValue(sid, forHTTPHeaderField: "X-Instagram-Session")
+                if let originalURL = authenticated.url,
+                   var comps = URLComponents(url: originalURL, resolvingAgainstBaseURL: false) {
+                    var items = comps.queryItems ?? []
+                    if !items.contains(where: { $0.name == "sessionid" }) {
+                        items.append(URLQueryItem(name: "sessionid", value: sid))
+                        comps.queryItems = items
+                        authenticated.url = comps.url
+                    }
                 }
             }
         }
@@ -438,6 +459,26 @@ class APIClient: ObservableObject {
     }
 
     func checkStatus(silent: Bool = false) async {
+        if useLocalIPDirectMode {
+            let ok = await relinkSessionSilentlyFromDevice(showToast: false)
+            if ok {
+                self.isServiceAvailable = true
+                return
+            }
+            if let sid = Self.loadSavedSessionId(), !sid.isEmpty {
+                let uid = Self.extractUserId(fromSessionId: sid)
+                let uname = self.sessionStatus.username
+                    ?? self.savedAccounts.first(where: { Self.extractUserId(fromSessionId: $0.sessionid) == uid })?.username
+                    ?? "usuario"
+                let kept = SessionStatus(logged_in: true, user_id: uid, username: uname, session_file_exists: true)
+                self.sessionStatus = kept
+                Self.saveCachedSessionStatus(kept)
+                self.isServiceAvailable = true
+                return
+            }
+            self.isServiceAvailable = true
+            return
+        }
         guard let url = URL(string: "\(serverURL)/api/status") else { return }
         do {
             let (data, _) = try await requestData(for: URLRequest(url: url))
@@ -586,6 +627,15 @@ class APIClient: ObservableObject {
     }
 
     func searchAccounts(query: String) async throws -> [SearchUser] {
+        if useLocalIPDirectMode {
+            if let direct = try? await directSearchAccountsFromDevice(query: query), !direct.isEmpty {
+                return direct
+            }
+            if await relinkSessionSilentlyFromDevice(showToast: false),
+               let retry = try? await directSearchAccountsFromDevice(query: query), !retry.isEmpty {
+                return retry
+            }
+        }
         do {
             return try await executeSearch(query: query)
         } catch {
@@ -637,6 +687,23 @@ class APIClient: ObservableObject {
     }
 
     func resolve(input: String, userId: String? = nil, forceRefresh: Bool = false) async throws -> ResolveResponse {
+        if !forceRefresh, let cached = getCachedProfile(for: input) {
+            return cached
+        }
+        if useLocalIPDirectMode, let uname = extractUsernameForDirectFallback(input) {
+            do {
+                let direct = try await directResolveProfileFromDevice(username: uname)
+                setCachedProfile(for: input, response: direct)
+                return direct
+            } catch {
+                if await relinkSessionSilentlyFromDevice(showToast: false),
+                   let retry = try? await directResolveProfileFromDevice(username: uname) {
+                    setCachedProfile(for: input, response: retry)
+                    return retry
+                }
+                throw error
+            }
+        }
         do {
             return try await executeResolve(input: input, userId: userId, forceRefresh: forceRefresh)
         } catch {
@@ -680,6 +747,15 @@ class APIClient: ObservableObject {
     }
 
     func fetchHighlight(pk: String) async throws -> HighlightDetailResponse {
+        if useLocalIPDirectMode {
+            if let direct = try? await directFetchHighlightFromDevice(pk: pk) {
+                return direct
+            }
+            if await relinkSessionSilentlyFromDevice(showToast: false),
+               let retry = try? await directFetchHighlightFromDevice(pk: pk) {
+                return retry
+            }
+        }
         do {
             return try await executeFetchHighlight(pk: pk)
         } catch {
@@ -953,6 +1029,32 @@ class APIClient: ObservableObject {
         guard !cleanSid.isEmpty else {
             throw NSError(domain: "IGSaver", code: 400, userInfo: [NSLocalizedDescriptionKey: "Pega una cookie sessionid válida."])
         }
+        if useLocalIPDirectMode {
+            Self.saveSessionId(cleanSid)
+            var jar = Self.loadInstagramWebCookies()
+            jar["sessionid"] = cleanSid
+            if let uid = Self.extractUserId(fromSessionId: cleanSid), !uid.isEmpty {
+                jar["ds_user_id"] = uid
+            }
+            Self.saveInstagramWebCookieMap(jar)
+
+            let verified = await directVerifyCurrentUserFromDevice(sessionId: cleanSid)
+            let uid = Self.extractUserId(fromSessionId: cleanSid)
+            let existing = Self.loadSavedAccounts().first {
+                !Self.isPlaceholderUsername($0.username) && Self.extractUserId(fromSessionId: $0.sessionid) == uid
+            }
+            let uname = verified?.username ?? existing?.username ?? (uid != nil ? "user_\(uid!)" : "usuario")
+            let fullName = verified?.fullName ?? existing?.fullName ?? uname
+            let pic = verified?.profilePic ?? existing?.profilePic ?? ""
+
+            addOrUpdateSavedAccount(username: uname, sessionid: cleanSid, fullName: fullName, profilePic: pic)
+            let updated = SessionStatus(logged_in: true, user_id: uid, username: uname, session_file_exists: true)
+            self.sessionStatus = updated
+            Self.saveCachedSessionStatus(updated)
+            self.isServiceAvailable = true
+            Task { await self.syncStoryHistoryWithServer() }
+            return "✅ Conectado desde tu propia IP (@\(uname))"
+        }
         let payload = LoginPayload(
             username: nil,
             password: nil,
@@ -1217,21 +1319,150 @@ class APIClient: ObservableObject {
     }
 
     // MARK: - Fallback Directo desde el iPhone (Evita bloqueo de IP de Render)
+    func setLocalIPDirectMode(_ enabled: Bool) {
+        useLocalIPDirectMode = enabled
+        UserDefaults.standard.set(enabled, forKey: Self.localIPModeDefaultsKey)
+    }
+
+    static func saveInstagramWebCookies(_ cookies: [HTTPCookie]) {
+        var map = loadInstagramWebCookies()
+        for cookie in cookies {
+            let domain = cookie.domain.lowercased()
+            guard domain.contains("instagram.com") else { continue }
+            let val = cookie.value.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !val.isEmpty && val != "\"\"" {
+                map[cookie.name] = val
+            }
+        }
+        saveInstagramWebCookieMap(map)
+    }
+
+    static func saveInstagramWebCookieMap(_ map: [String: String]) {
+        if let data = try? JSONEncoder().encode(map) {
+            UserDefaults.standard.set(data, forKey: webCookiesDefaultsKey)
+        }
+    }
+
+    static func loadInstagramWebCookies() -> [String: String] {
+        guard let data = UserDefaults.standard.data(forKey: webCookiesDefaultsKey),
+              let decoded = try? JSONDecoder().decode([String: String].self, from: data) else {
+            return [:]
+        }
+        return decoded
+    }
+
+    private func captureRotatedCookies(from response: URLResponse?) {
+        guard let http = response as? HTTPURLResponse,
+              let url = http.url,
+              let fields = http.allHeaderFields as? [String: String] else { return }
+        let cookies = HTTPCookie.cookies(withResponseHeaderFields: fields, for: url)
+        guard !cookies.isEmpty else { return }
+        Self.saveInstagramWebCookies(cookies)
+        if let newSid = cookies.first(where: { $0.name.lowercased() == "sessionid" })?.value,
+           newSid.count > 10 {
+            Self.saveSessionId(newSid)
+        }
+    }
+
+    /// Re-vincula silenciosamente la sesión leyendo las cookies persistentes del WebView del iPhone
+    /// y refrescando cookies desde la propia IP del dispositivo, sin pedir contraseña ni crear un login nuevo.
+    @discardableResult
+    func relinkSessionSilentlyFromDevice(showToast: Bool = false) async -> Bool {
+        let webCookies: [HTTPCookie] = await withCheckedContinuation { continuation in
+            WKWebsiteDataStore.default().httpCookieStore.getAllCookies { cookies in
+                continuation.resume(returning: cookies)
+            }
+        }
+        let igCookies = webCookies.filter { $0.domain.lowercased().contains("instagram.com") }
+        if !igCookies.isEmpty {
+            Self.saveInstagramWebCookies(igCookies)
+        }
+        var jar = Self.loadInstagramWebCookies()
+        if let webSid = igCookies.first(where: { $0.name.lowercased() == "sessionid" })?.value, webSid.count > 10 {
+            Self.saveSessionId(webSid)
+            jar["sessionid"] = webSid
+            if let uid = Self.extractUserId(fromSessionId: webSid), !uid.isEmpty {
+                jar["ds_user_id"] = uid
+            }
+            Self.saveInstagramWebCookieMap(jar)
+        }
+
+        guard let sid = Self.loadSavedSessionId(), !sid.isEmpty else {
+            if showToast {
+                toastMessage = "No hay sesión guardada en este iPhone. Inicia sesión una vez en Web Oficial."
+            }
+            return false
+        }
+
+        // Refrescar cookies (csrftoken / rur / sessionid rotado) desde la propia IP del iPhone
+        if let homeURL = URL(string: "https://www.instagram.com/") {
+            if let (_, resp) = try? await URLSession.shared.data(for: directInstagramRequest(url: homeURL)) {
+                captureRotatedCookies(from: resp)
+            }
+        }
+
+        let currentSid = Self.loadSavedSessionId() ?? sid
+        let verified = await directVerifyCurrentUserFromDevice(sessionId: currentSid)
+        if let verified = verified {
+            let uid = Self.extractUserId(fromSessionId: currentSid)
+            addOrUpdateSavedAccount(
+                username: verified.username,
+                sessionid: currentSid,
+                fullName: verified.fullName,
+                profilePic: verified.profilePic
+            )
+            let updated = SessionStatus(logged_in: true, user_id: uid, username: verified.username, session_file_exists: true)
+            self.sessionStatus = updated
+            Self.saveCachedSessionStatus(updated)
+            self.isServiceAvailable = true
+            if showToast {
+                toastMessage = "✅ Sesión re-vinculada desde tu propia IP (@\(verified.username))"
+            }
+            return true
+        }
+        if showToast {
+            toastMessage = "Cookies sincronizadas desde tu IP. Si Instagram pidió verificación, ábrelo una vez en Web Oficial."
+        }
+        return false
+    }
+
+    private func directVerifyCurrentUserFromDevice(sessionId: String) async -> (username: String, fullName: String, profilePic: String)? {
+        guard let url = URL(string: "https://www.instagram.com/api/v1/accounts/current_user/?edit=true") else { return nil }
+        guard let (data, resp) = try? await URLSession.shared.data(for: directInstagramRequest(url: url)) else { return nil }
+        captureRotatedCookies(from: resp)
+        guard let http = resp as? HTTPURLResponse, http.statusCode == 200,
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let user = json["user"] as? [String: Any],
+              let uname = user["username"] as? String, !uname.isEmpty else { return nil }
+        let fullName = (user["full_name"] as? String) ?? uname
+        let pic = (user["profile_pic_url"] as? String) ?? ""
+        return (uname, fullName, pic)
+    }
+
     private func directInstagramRequest(url: URL) -> URLRequest {
         var req = URLRequest(url: url)
         req.timeoutInterval = 20
+        req.httpShouldHandleCookies = false
         req.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1", forHTTPHeaderField: "User-Agent")
         req.setValue("936619743392459", forHTTPHeaderField: "X-IG-App-ID")
         req.setValue("XMLHttpRequest", forHTTPHeaderField: "X-Requested-With")
         req.setValue("0", forHTTPHeaderField: "X-IG-WWW-Claim")
         req.setValue("https://www.instagram.com", forHTTPHeaderField: "Origin")
         req.setValue("https://www.instagram.com/", forHTTPHeaderField: "Referer")
+
+        var jar = Self.loadInstagramWebCookies()
         if let sid = Self.loadSavedSessionId(), !sid.isEmpty {
-            var cookieParts = ["sessionid=\(sid)"]
+            jar["sessionid"] = sid
             if let uid = Self.extractUserId(fromSessionId: sid), !uid.isEmpty {
-                cookieParts.append("ds_user_id=\(uid)")
+                jar["ds_user_id"] = uid
             }
-            req.setValue(cookieParts.joined(separator: "; "), forHTTPHeaderField: "Cookie")
+        }
+        if let csrf = jar["csrftoken"], !csrf.isEmpty {
+            req.setValue(csrf, forHTTPHeaderField: "X-CSRFToken")
+        }
+        if !jar.isEmpty {
+            let cookieHeader = jar.map { "\($0.key)=\($0.value)" }.joined(separator: "; ")
+            req.setValue(cookieHeader, forHTTPHeaderField: "Cookie")
         }
         return req
     }
@@ -1261,6 +1492,7 @@ class APIClient: ObservableObject {
         ]
         guard let url = comps.url else { return [] }
         let (data, resp) = try await URLSession.shared.data(for: directInstagramRequest(url: url))
+        captureRotatedCookies(from: resp)
         guard let http = resp as? HTTPURLResponse, http.statusCode == 200,
               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let usersArr = json["users"] as? [[String: Any]] else { return [] }
