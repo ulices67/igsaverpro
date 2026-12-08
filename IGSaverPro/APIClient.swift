@@ -1044,8 +1044,8 @@ class APIClient: ObservableObject {
                 !Self.isPlaceholderUsername($0.username) && Self.extractUserId(fromSessionId: $0.sessionid) == uid
             }
             let uname = verified?.username ?? existing?.username ?? (uid != nil ? "user_\(uid!)" : "usuario")
-            let fullName = verified?.fullName ?? existing?.fullName ?? uname
-            let pic = verified?.profilePic ?? existing?.profilePic ?? ""
+            let fullName = verified?.fullName ?? existing?.full_name ?? uname
+            let pic = verified?.profilePic ?? existing?.profile_pic_url ?? ""
 
             addOrUpdateSavedAccount(username: uname, sessionid: cleanSid, fullName: fullName, profilePic: pic)
             let updated = SessionStatus(logged_in: true, user_id: uid, username: uname, session_file_exists: true)
