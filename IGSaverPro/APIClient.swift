@@ -1427,6 +1427,17 @@ class APIClient: ObservableObject {
     }
 
     private func directVerifyCurrentUserFromDevice(sessionId: String) async -> (username: String, fullName: String, profilePic: String)? {
+        let webRes = await InstagramLocalWebBridge.shared.fetchJSON(
+            path: "/api/v1/accounts/current_user/?edit=true",
+            fallbackSessionId: sessionId
+        )
+        if webRes.status == 200,
+           let user = webRes.json?["user"] as? [String: Any],
+           let uname = user["username"] as? String, !uname.isEmpty {
+            let fullName = (user["full_name"] as? String) ?? uname
+            let pic = (user["profile_pic_url"] as? String) ?? ""
+            return (uname, fullName, pic)
+        }
         guard let url = URL(string: "https://www.instagram.com/api/v1/accounts/current_user/?edit=true") else { return nil }
         guard let (data, resp) = try? await URLSession.shared.data(for: directInstagramRequest(url: url)) else { return nil }
         captureRotatedCookies(from: resp)
@@ -1447,7 +1458,6 @@ class APIClient: ObservableObject {
         req.setValue("936619743392459", forHTTPHeaderField: "X-IG-App-ID")
         req.setValue("XMLHttpRequest", forHTTPHeaderField: "X-Requested-With")
         req.setValue("0", forHTTPHeaderField: "X-IG-WWW-Claim")
-        req.setValue("https://www.instagram.com", forHTTPHeaderField: "Origin")
         req.setValue("https://www.instagram.com/", forHTTPHeaderField: "Referer")
         req.setValue("*/*", forHTTPHeaderField: "Accept")
         req.setValue("es-MX,es;q=0.9,en;q=0.8", forHTTPHeaderField: "Accept-Language")
@@ -1489,6 +1499,36 @@ class APIClient: ObservableObject {
     private func directSearchAccountsFromDevice(query: String) async throws -> [SearchUser] {
         let clean = query.trimmingCharacters(in: .whitespacesAndNewlines).replacingOccurrences(of: "@", with: "")
         guard !clean.isEmpty else { return [] }
+
+        // 0) Bridge nativo WKWebView (misma sesión, TLS y cookies reales de Safari en tu iPhone)
+        let qEnc = clean.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? clean
+        let bridgeRes = await InstagramLocalWebBridge.shared.fetchJSON(
+            path: "/api/v1/web/search/topsearch/?context=blended&query=\(qEnc)&include_reel=true",
+            fallbackSessionId: Self.loadSavedSessionId()
+        )
+        if bridgeRes.status == 200,
+           let usersArr = bridgeRes.json?["users"] as? [[String: Any]], !usersArr.isEmpty {
+            return usersArr.compactMap { entry in
+                let u = (entry["user"] as? [String: Any]) ?? entry
+                guard let username = u["username"] as? String else { return nil }
+                let pk = String(describing: u["pk"] ?? u["id"] ?? "")
+                let fullName = (u["full_name"] as? String) ?? ""
+                let pic = (u["profile_pic_url"] as? String) ?? ""
+                let isPrivate = (u["is_private"] as? Bool) ?? false
+                let isVerified = (u["is_verified"] as? Bool) ?? false
+                let latestReel = (u["latest_reel_media"] as? Int) ?? 0
+                return SearchUser(
+                    pk: pk,
+                    username: username,
+                    full_name: fullName,
+                    profile_pic_url: pic,
+                    is_private: isPrivate,
+                    is_verified: isVerified,
+                    has_stories: latestReel > 0,
+                    following: false
+                )
+            }
+        }
 
         // 1) Endpoint móvil autenticado directo desde la IP del iPhone (i.instagram.com/api/v1/users/search/)
         if var comps = URLComponents(string: "https://i.instagram.com/api/v1/users/search/") {
@@ -1570,7 +1610,27 @@ class APIClient: ObservableObject {
         var lastStatusCode = 0
         var confirmedNotFoundByJson = false
 
-        // Ruta 1: web_profile_info (JSON con perfil + posts)
+        // Ruta 0: Bridge nativo WKWebView dentro de instagram.com (TLS real de Safari + cookies persistentes, cero 403)
+        let qUser = clean.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? clean
+        let wbProfile = await InstagramLocalWebBridge.shared.fetchJSON(
+            path: "/api/v1/users/web_profile_info/?username=\(qUser)",
+            fallbackSessionId: Self.loadSavedSessionId()
+        )
+        if wbProfile.status > 0 { lastStatusCode = wbProfile.status }
+        if wbProfile.status == 200,
+           let dataDict = wbProfile.json?["data"] as? [String: Any],
+           let u = dataDict["user"] as? [String: Any],
+           let pk = u["id"] as? String {
+            return await buildDirectProfileResponse(fromWebProfileUser: u, pk: pk, fallbackUsername: clean)
+        }
+        if let json = wbProfile.json {
+            let msgStr = String(describing: json["message"] ?? "").lowercased()
+            if wbProfile.status == 404 && (msgStr.contains("not found") || msgStr.contains("couldn't find")) {
+                confirmedNotFoundByJson = true
+            }
+        }
+
+        // Ruta 1: web_profile_info vía URLSession
         if var comps = URLComponents(string: "https://www.instagram.com/api/v1/users/web_profile_info/") {
             comps.queryItems = [URLQueryItem(name: "username", value: clean)]
             if let url = comps.url,
@@ -1846,6 +1906,16 @@ class APIClient: ObservableObject {
     }
 
     private func directFetchActiveStoriesFromDevice(userId: String, username: String) async -> [StoryItem] {
+        let wb = await InstagramLocalWebBridge.shared.fetchJSON(
+            path: "/api/v1/feed/reels_media/?reel_ids=\(userId)",
+            fallbackSessionId: Self.loadSavedSessionId()
+        )
+        if wb.status == 200,
+           let reels = wb.json?["reels"] as? [String: Any],
+           let reel = (reels[userId] as? [String: Any]) ?? (reels.values.first as? [String: Any]),
+           let rawItems = reel["items"] as? [[String: Any]] {
+            return parseDirectReelItems(rawItems, username: username, prefix: "story")
+        }
         guard let url = URL(string: "https://www.instagram.com/api/v1/feed/reels_media/?reel_ids=\(userId)") else { return [] }
         guard let (data, resp) = try? await URLSession.shared.data(for: directInstagramRequest(url: url)),
               let http = resp as? HTTPURLResponse, http.statusCode == 200,
@@ -1857,6 +1927,21 @@ class APIClient: ObservableObject {
     }
 
     private func directFetchHighlightsTrayFromDevice(userId: String, defaultCover: String) async -> [HighlightTrayItem] {
+        let wb = await InstagramLocalWebBridge.shared.fetchJSON(
+            path: "/api/v1/highlights/\(userId)/highlights_tray/",
+            fallbackSessionId: Self.loadSavedSessionId()
+        )
+        if wb.status == 200, let tray = wb.json?["tray"] as? [[String: Any]] {
+            return tray.compactMap { h in
+                let rawId = String(describing: h["id"] ?? "")
+                let pk = rawId.replacingOccurrences(of: "highlight:", with: "")
+                guard !pk.isEmpty else { return nil }
+                let title = (h["title"] as? String) ?? "Destacada"
+                let cover = ((h["cover_media"] as? [String: Any])?["cropped_image_version"] as? [String: Any])?["url"] as? String ?? defaultCover
+                let count = (h["media_count"] as? Int) ?? 0
+                return HighlightTrayItem(pk: pk, title: title, cover_url: cover, media_count: count)
+            }
+        }
         guard let url = URL(string: "https://www.instagram.com/api/v1/highlights/\(userId)/highlights_tray/") else { return [] }
         guard let (data, resp) = try? await URLSession.shared.data(for: directInstagramRequest(url: url)),
               let http = resp as? HTTPURLResponse, http.statusCode == 200,
@@ -1875,8 +1960,21 @@ class APIClient: ObservableObject {
 
     private func directFetchHighlightFromDevice(pk: String) async throws -> HighlightDetailResponse {
         let cleanPK = pk.filter(\.isNumber)
-        guard !cleanPK.isEmpty,
-              let url = URL(string: "https://www.instagram.com/api/v1/feed/reels_media/?reel_ids=highlight%3A\(cleanPK)") else {
+        guard !cleanPK.isEmpty else { throw URLError(.badURL) }
+        let wb = await InstagramLocalWebBridge.shared.fetchJSON(
+            path: "/api/v1/feed/reels_media/?reel_ids=highlight%3A\(cleanPK)",
+            fallbackSessionId: Self.loadSavedSessionId()
+        )
+        if wb.status == 200,
+           let reels = wb.json?["reels"] as? [String: Any],
+           let reel = (reels["highlight:\(cleanPK)"] as? [String: Any]) ?? (reels.values.first as? [String: Any]),
+           let rawItems = reel["items"] as? [[String: Any]] {
+            let uname = ((reel["user"] as? [String: Any])?["username"] as? String) ?? "user"
+            let title = (reel["title"] as? String) ?? "Destacada"
+            let items = parseDirectReelItems(rawItems, username: uname, prefix: "highlight_\(cleanPK)")
+            return HighlightDetailResponse(status: "ok", pk: cleanPK, title: title, username: uname, count: items.count, items: items)
+        }
+        guard let url = URL(string: "https://www.instagram.com/api/v1/feed/reels_media/?reel_ids=highlight%3A\(cleanPK)") else {
             throw URLError(.badURL)
         }
         let (data, resp) = try await URLSession.shared.data(for: directInstagramRequest(url: url))
@@ -1922,5 +2020,124 @@ class APIClient: ObservableObject {
                 filename: "\(username)_\(prefix)_\(pk).\(ext)"
             )
         }
+    }
+}
+
+
+// MARK: - Bridge WKWebView Local (Misma IP, TLS real de Safari y cookies persistentes de instagram.com)
+@MainActor
+final class InstagramLocalWebBridge: NSObject, WKNavigationDelegate {
+    static let shared = InstagramLocalWebBridge()
+    private var webView: WKWebView?
+    private var isReady = false
+    private var isLoadingPage = false
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+
+    func ensureLoaded(fallbackSessionId: String?) async {
+        if isReady, let wv = webView, wv.url?.host?.contains("instagram.com") == true {
+            return
+        }
+        if let sid = fallbackSessionId, !sid.isEmpty {
+            await injectSessionCookieIfMissing(sessionId: sid)
+        }
+        if webView == nil {
+            let config = WKWebViewConfiguration()
+            config.websiteDataStore = WKWebsiteDataStore.default()
+            let wv = WKWebView(frame: CGRect(x: 0, y: 0, width: 390, height: 844), configuration: config)
+            wv.customUserAgent = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1"
+            wv.navigationDelegate = self
+            self.webView = wv
+        }
+        if !isLoadingPage, let wv = webView, let homeURL = URL(string: "https://www.instagram.com/") {
+            isLoadingPage = true
+            wv.load(URLRequest(url: homeURL))
+        }
+        await withCheckedContinuation { cont in
+            if isReady {
+                cont.resume()
+            } else {
+                waiters.append(cont)
+                // Timeout de seguridad (10s) para no bloquear nunca
+                DispatchQueue.main.asyncAfter(deadline: .now() + 10) { [weak self] in
+                    self?.resumeAllWaiters()
+                }
+            }
+        }
+    }
+
+    private func injectSessionCookieIfMissing(sessionId: String) async {
+        let store = WKWebsiteDataStore.default().httpCookieStore
+        let existing: [HTTPCookie] = await withCheckedContinuation { cont in
+            store.getAllCookies { cookies in cont.resume(returning: cookies) }
+        }
+        let hasSid = existing.contains { $0.domain.lowercased().contains("instagram.com") && $0.name.lowercased() == "sessionid" && !$0.value.isEmpty }
+        if !hasSid, let cookie = HTTPCookie(properties: [
+            .domain: ".instagram.com",
+            .path: "/",
+            .name: "sessionid",
+            .value: sessionId,
+            .secure: true,
+            .expires: Date().addingTimeInterval(86400 * 90)
+        ]) {
+            await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+                store.setCookie(cookie) { cont.resume() }
+            }
+        }
+    }
+
+    private func resumeAllWaiters() {
+        isReady = true
+        isLoadingPage = false
+        let list = waiters
+        waiters.removeAll()
+        for c in list { c.resume() }
+    }
+
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        resumeAllWaiters()
+    }
+
+    func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+        resumeAllWaiters()
+    }
+
+    func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+        resumeAllWaiters()
+    }
+
+    func fetchJSON(path: String, fallbackSessionId: String?) async -> (status: Int, json: [String: Any]?) {
+        await ensureLoaded(fallbackSessionId: fallbackSessionId)
+        guard let wv = webView else { return (0, nil) }
+        let js = """
+        const csrf = (document.cookie.match(/(?:^|;\s*)csrftoken=([^;]+)/) || [])[1] || '';
+        const headers = {
+            'X-IG-App-ID': '936619743392459',
+            'X-Requested-With': 'XMLHttpRequest',
+            'Accept': '*/*'
+        };
+        if (csrf) headers['X-CSRFToken'] = decodeURIComponent(csrf);
+        const res = await fetch(path, {
+            method: 'GET',
+            credentials: 'include',
+            headers: headers
+        });
+        const text = await res.text();
+        return { status: res.status, text: text };
+        """
+        guard let raw = try? await wv.callAsyncJavaScript(
+            js,
+            arguments: ["path": path],
+            in: nil,
+            contentWorld: .page
+        ) as? [String: Any] else {
+            return (0, nil)
+        }
+        let status = (raw["status"] as? Int) ?? 0
+        let text = (raw["text"] as? String) ?? ""
+        if let data = text.data(using: .utf8),
+           let parsed = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+            return (status, parsed)
+        }
+        return (status, nil)
     }
 }
