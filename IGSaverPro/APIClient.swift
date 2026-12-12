@@ -2109,7 +2109,7 @@ final class InstagramLocalWebBridge: NSObject, WKNavigationDelegate {
         await ensureLoaded(fallbackSessionId: fallbackSessionId)
         guard let wv = webView else { return (0, nil) }
         let js = """
-        const csrf = (document.cookie.match(/(?:^|;\s*)csrftoken=([^;]+)/) || [])[1] || '';
+        const csrf = (document.cookie.match(/(?:^|;\\s*)csrftoken=([^;]+)/) || [])[1] || '';
         const headers = {
             'X-IG-App-ID': '936619743392459',
             'X-Requested-With': 'XMLHttpRequest',
@@ -2134,7 +2134,7 @@ final class InstagramLocalWebBridge: NSObject, WKNavigationDelegate {
         }
         let status = (raw["status"] as? Int) ?? 0
         let text = (raw["text"] as? String) ?? ""
-        if let data = text.data(using: .utf8),
+        if let data = text.data(using: String.Encoding.utf8),
            let parsed = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
             return (status, parsed)
         }
