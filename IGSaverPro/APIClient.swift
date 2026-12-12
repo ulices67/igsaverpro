@@ -1488,63 +1488,134 @@ class APIClient: ObservableObject {
 
     private func directSearchAccountsFromDevice(query: String) async throws -> [SearchUser] {
         let clean = query.trimmingCharacters(in: .whitespacesAndNewlines).replacingOccurrences(of: "@", with: "")
-        guard !clean.isEmpty,
-              var comps = URLComponents(string: "https://www.instagram.com/api/v1/web/search/topsearch/") else { return [] }
-        comps.queryItems = [
-            URLQueryItem(name: "context", value: "blended"),
-            URLQueryItem(name: "query", value: clean),
-            URLQueryItem(name: "include_reel", value: "true")
-        ]
-        guard let url = comps.url else { return [] }
-        let (data, resp) = try await URLSession.shared.data(for: directInstagramRequest(url: url))
-        captureRotatedCookies(from: resp)
-        guard let http = resp as? HTTPURLResponse, http.statusCode == 200,
-              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let usersArr = json["users"] as? [[String: Any]] else { return [] }
-        return usersArr.compactMap { entry in
-            guard let u = entry["user"] as? [String: Any],
-                  let username = u["username"] as? String else { return nil }
-            let pk = String(describing: u["pk"] ?? "")
-            let fullName = (u["full_name"] as? String) ?? ""
-            let pic = (u["profile_pic_url"] as? String) ?? ""
-            let isPrivate = (u["is_private"] as? Bool) ?? false
-            let isVerified = (u["is_verified"] as? Bool) ?? false
-            let latestReel = (u["latest_reel_media"] as? Int) ?? 0
-            return SearchUser(
-                pk: pk,
-                username: username,
-                full_name: fullName,
-                profile_pic_url: pic,
-                is_private: isPrivate,
-                is_verified: isVerified,
-                has_stories: latestReel > 0,
-                following: false
-            )
+        guard !clean.isEmpty else { return [] }
+
+        // 1) Endpoint móvil autenticado directo desde la IP del iPhone (i.instagram.com/api/v1/users/search/)
+        if var comps = URLComponents(string: "https://i.instagram.com/api/v1/users/search/") {
+            comps.queryItems = [
+                URLQueryItem(name: "q", value: clean),
+                URLQueryItem(name: "count", value: "15")
+            ]
+            if let url = comps.url,
+               let (data, resp) = try? await URLSession.shared.data(for: directInstagramRequest(url: url)) {
+                captureRotatedCookies(from: resp)
+                if let http = resp as? HTTPURLResponse, http.statusCode == 200,
+                   let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                   let usersArr = json["users"] as? [[String: Any]], !usersArr.isEmpty {
+                    return usersArr.compactMap { u in
+                        guard let username = u["username"] as? String else { return nil }
+                        let pk = String(describing: u["pk"] ?? u["id"] ?? "")
+                        let fullName = (u["full_name"] as? String) ?? ""
+                        let pic = (u["profile_pic_url"] as? String) ?? ""
+                        let isPrivate = (u["is_private"] as? Bool) ?? false
+                        let isVerified = (u["is_verified"] as? Bool) ?? false
+                        let latestReel = (u["latest_reel_media"] as? Int) ?? 0
+                        return SearchUser(
+                            pk: pk,
+                            username: username,
+                            full_name: fullName,
+                            profile_pic_url: pic,
+                            is_private: isPrivate,
+                            is_verified: isVerified,
+                            has_stories: latestReel > 0,
+                            following: false
+                        )
+                    }
+                }
+            }
         }
+
+        // 2) Fallback topsearch web
+        if var comps = URLComponents(string: "https://www.instagram.com/api/v1/web/search/topsearch/") {
+            comps.queryItems = [
+                URLQueryItem(name: "context", value: "blended"),
+                URLQueryItem(name: "query", value: clean),
+                URLQueryItem(name: "include_reel", value: "true")
+            ]
+            if let url = comps.url,
+               let (data, resp) = try? await URLSession.shared.data(for: directInstagramRequest(url: url)) {
+                captureRotatedCookies(from: resp)
+                if let http = resp as? HTTPURLResponse, http.statusCode == 200,
+                   let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                   let usersArr = json["users"] as? [[String: Any]], !usersArr.isEmpty {
+                    return usersArr.compactMap { entry in
+                        let u = (entry["user"] as? [String: Any]) ?? entry
+                        guard let username = u["username"] as? String else { return nil }
+                        let pk = String(describing: u["pk"] ?? u["id"] ?? "")
+                        let fullName = (u["full_name"] as? String) ?? ""
+                        let pic = (u["profile_pic_url"] as? String) ?? ""
+                        let isPrivate = (u["is_private"] as? Bool) ?? false
+                        let isVerified = (u["is_verified"] as? Bool) ?? false
+                        let latestReel = (u["latest_reel_media"] as? Int) ?? 0
+                        return SearchUser(
+                            pk: pk,
+                            username: username,
+                            full_name: fullName,
+                            profile_pic_url: pic,
+                            is_private: isPrivate,
+                            is_verified: isVerified,
+                            has_stories: latestReel > 0,
+                            following: false
+                        )
+                    }
+                }
+            }
+        }
+        return []
     }
 
     private func directResolveProfileFromDevice(username: String, knownUserId: String? = nil) async throws -> ResolveResponse {
         let clean = username.trimmingCharacters(in: .whitespacesAndNewlines).replacingOccurrences(of: "@", with: "")
+        let encodedClean = clean.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? clean
         var lastStatusCode = 0
+        var confirmedNotFoundByJson = false
 
-        // Ruta 1: web_profile_info (rápida, devuelve perfil + posts)
+        // Ruta 1: web_profile_info (JSON con perfil + posts)
         if var comps = URLComponents(string: "https://www.instagram.com/api/v1/users/web_profile_info/") {
             comps.queryItems = [URLQueryItem(name: "username", value: clean)]
             if let url = comps.url,
                let (data, resp) = try? await URLSession.shared.data(for: directInstagramRequest(url: url)) {
                 captureRotatedCookies(from: resp)
-                lastStatusCode = (resp as? HTTPURLResponse)?.statusCode ?? 0
-                if lastStatusCode == 200,
-                   let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                   let dataDict = json["data"] as? [String: Any],
-                   let u = dataDict["user"] as? [String: Any],
-                   let pk = u["id"] as? String {
-                    return await buildDirectProfileResponse(fromWebProfileUser: u, pk: pk, fallbackUsername: clean)
+                let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+                if code > 0 { lastStatusCode = code }
+                if let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                    if code == 200,
+                       let dataDict = json["data"] as? [String: Any],
+                       let u = dataDict["user"] as? [String: Any],
+                       let pk = u["id"] as? String {
+                        return await buildDirectProfileResponse(fromWebProfileUser: u, pk: pk, fallbackUsername: clean)
+                    }
+                    let msgStr = String(describing: json["message"] ?? "").lowercased()
+                    if code == 404 && (msgStr.contains("not found") || msgStr.contains("couldn't find")) {
+                        confirmedNotFoundByJson = true
+                    }
                 }
             }
         }
 
-        // Ruta 2: Resolver userId (si ya lo conocemos o vía topsearch) y consultar /api/v1/users/{uid}/info/
+        // Ruta 2 y 3: /api/v1/users/{username}/usernameinfo/ (www y i.instagram.com — JSON real)
+        let usernameInfoCandidates = [
+            "https://www.instagram.com/api/v1/users/\(encodedClean)/usernameinfo/",
+            "https://i.instagram.com/api/v1/users/\(encodedClean)/usernameinfo/"
+        ]
+        for urlStr in usernameInfoCandidates {
+            guard let infoURL = URL(string: urlStr),
+                  let (data, resp) = try? await URLSession.shared.data(for: directInstagramRequest(url: infoURL)) else { continue }
+            captureRotatedCookies(from: resp)
+            let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+            if code > 0 { lastStatusCode = code }
+            if let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                if code == 200, let u = json["user"] as? [String: Any] {
+                    return await buildDirectProfileResponse(fromMobileUser: u, fallbackUsername: clean)
+                }
+                let msgStr = String(describing: json["message"] ?? "").lowercased()
+                if code == 404 && (msgStr.contains("not found") || msgStr.contains("couldn't find")) {
+                    confirmedNotFoundByJson = true
+                }
+            }
+        }
+
+        // Ruta 4: Resolver userId (knownUserId o búsqueda móvil) y consultar i.instagram.com/api/v1/users/{uid}/info/
         var resolvedUid = (knownUserId?.filter(\.isNumber).isEmpty == false) ? knownUserId!.filter(\.isNumber) : ""
         var matchedSearchUser: SearchUser? = nil
         if resolvedUid.isEmpty {
@@ -1557,7 +1628,7 @@ class APIClient: ObservableObject {
         }
 
         if !resolvedUid.isEmpty,
-           let infoURL = URL(string: "https://www.instagram.com/api/v1/users/\(resolvedUid)/info/"),
+           let infoURL = URL(string: "https://i.instagram.com/api/v1/users/\(resolvedUid)/info/"),
            let (data, resp) = try? await URLSession.shared.data(for: directInstagramRequest(url: infoURL)) {
             captureRotatedCookies(from: resp)
             let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
@@ -1565,51 +1636,11 @@ class APIClient: ObservableObject {
             if code == 200,
                let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                let u = json["user"] as? [String: Any] {
-                let uname = (u["username"] as? String) ?? clean
-                let fullName = (u["full_name"] as? String) ?? matchedSearchUser?.full_name ?? uname
-                let bio = (u["biography"] as? String) ?? ""
-                let hdPic = ((u["hd_profile_pic_url_info"] as? [String: Any])?["url"] as? String)
-                    ?? (u["profile_pic_url"] as? String)
-                    ?? matchedSearchUser?.profile_pic_url ?? ""
-                let isPrivate = (u["is_private"] as? Bool) ?? matchedSearchUser?.is_private ?? false
-                let isVerified = (u["is_verified"] as? Bool) ?? matchedSearchUser?.is_verified ?? false
-                let mediaCount = (u["media_count"] as? Int) ?? 0
-                let followerCount = (u["follower_count"] as? Int) ?? 0
-                let followingCount = (u["following_count"] as? Int) ?? 0
-
-                async let storiesTask = directFetchActiveStoriesFromDevice(userId: resolvedUid, username: uname)
-                async let highlightsTask = directFetchHighlightsTrayFromDevice(userId: resolvedUid, defaultCover: hdPic)
-                async let postsTask = directFetchUserFeedPostsFromDevice(userId: resolvedUid, username: uname)
-                let (stories, highlights, posts) = await (storiesTask, highlightsTask, postsTask)
-
-                let profileUser = ProfileUser(
-                    pk: resolvedUid,
-                    username: uname,
-                    full_name: fullName,
-                    biography: bio,
-                    profile_pic_hd: hdPic,
-                    is_private: isPrivate,
-                    is_verified: isVerified,
-                    media_count: mediaCount,
-                    follower_count: followerCount,
-                    following_count: followingCount
-                )
-                return ResolveResponse(
-                    status: "ok",
-                    type: "profile",
-                    user: profileUser,
-                    stories: stories,
-                    highlights: highlights,
-                    posts: posts,
-                    next_cursor: "",
-                    username: uname,
-                    count: 1,
-                    items: [StoryItem(pk: resolvedUid, media_type: "photo", url: hdPic, thumbnail: hdPic, taken_at: nil, filename: "\(uname)_profile_hd.jpg")]
-                )
+                return await buildDirectProfileResponse(fromMobileUser: u, fallbackUsername: clean, fallbackSearchUser: matchedSearchUser)
             }
         }
 
-        // Si encontramos al menos el usuario en topsearch, construir perfil con historias y destacadas
+        // Ruta 5: Si al menos apareció en búsqueda, construir perfil con historias, destacadas y feed
         if let m = matchedSearchUser, !m.pk.isEmpty {
             async let storiesTask = directFetchActiveStoriesFromDevice(userId: m.pk, username: m.username)
             async let highlightsTask = directFetchHighlightsTrayFromDevice(userId: m.pk, defaultCover: m.profile_pic_url)
@@ -1642,18 +1673,67 @@ class APIClient: ObservableObject {
             )
         }
 
+        let hasSession = (Self.loadSavedSessionId()?.isEmpty == false)
         let msg: String
-        switch lastStatusCode {
-        case 404:
-            msg = "No se encontró @\(clean) en Instagram (puede haber cambiado de nombre o estar desactivada)."
-        case 401, 403:
-            msg = "Instagram pidió refrescar tu sesión (HTTP \(lastStatusCode)). Abre Sesión → Web Oficial una vez para actualizar las cookies en tu iPhone."
-        case 429:
-            msg = "Instagram limitó temporalmente las consultas desde tu IP (429). Espera unos segundos e inténtalo de nuevo."
-        default:
-            msg = "No se pudo cargar @\(clean) desde Instagram (código \(lastStatusCode)). Verifica tu sesión en Web Oficial."
+        if confirmedNotFoundByJson {
+            msg = "Instagram indicó que @\(clean) no existe, cambió de nombre o te bloqueó."
+        } else if !hasSession || lastStatusCode == 401 || lastStatusCode == 403 {
+            msg = "Tu sesión de Instagram necesita actualizarse en este iPhone (HTTP \(lastStatusCode)). Entra a Sesión → Web Oficial una vez."
+        } else if lastStatusCode == 429 {
+            msg = "Instagram limitó temporalmente las consultas desde tu IP (429). Espera unos segundos y vuelve a intentar."
+        } else {
+            msg = "No se pudo cargar @\(clean) desde tu IP (HTTP \(lastStatusCode)). Revisa tu sesión en Web Oficial."
         }
         throw NSError(domain: "IGDirect", code: lastStatusCode, userInfo: [NSLocalizedDescriptionKey: msg])
+    }
+
+    private func buildDirectProfileResponse(
+        fromMobileUser u: [String: Any],
+        fallbackUsername: String,
+        fallbackSearchUser: SearchUser? = nil
+    ) async -> ResolveResponse {
+        let pk = String(describing: u["pk"] ?? u["id"] ?? fallbackSearchUser?.pk ?? "")
+        let uname = (u["username"] as? String) ?? fallbackSearchUser?.username ?? fallbackUsername
+        let fullName = (u["full_name"] as? String) ?? fallbackSearchUser?.full_name ?? uname
+        let bio = (u["biography"] as? String) ?? ""
+        let hdPic = ((u["hd_profile_pic_url_info"] as? [String: Any])?["url"] as? String)
+            ?? (u["profile_pic_url"] as? String)
+            ?? fallbackSearchUser?.profile_pic_url ?? ""
+        let isPrivate = (u["is_private"] as? Bool) ?? fallbackSearchUser?.is_private ?? false
+        let isVerified = (u["is_verified"] as? Bool) ?? fallbackSearchUser?.is_verified ?? false
+        let mediaCount = (u["media_count"] as? Int) ?? 0
+        let followerCount = (u["follower_count"] as? Int) ?? 0
+        let followingCount = (u["following_count"] as? Int) ?? 0
+
+        async let storiesTask = directFetchActiveStoriesFromDevice(userId: pk, username: uname)
+        async let highlightsTask = directFetchHighlightsTrayFromDevice(userId: pk, defaultCover: hdPic)
+        async let postsTask = directFetchUserFeedPostsFromDevice(userId: pk, username: uname)
+        let (stories, highlights, posts) = await (storiesTask, highlightsTask, postsTask)
+
+        let profileUser = ProfileUser(
+            pk: pk,
+            username: uname,
+            full_name: fullName,
+            biography: bio,
+            profile_pic_hd: hdPic,
+            is_private: isPrivate,
+            is_verified: isVerified,
+            media_count: mediaCount,
+            follower_count: followerCount,
+            following_count: followingCount
+        )
+        return ResolveResponse(
+            status: "ok",
+            type: "profile",
+            user: profileUser,
+            stories: stories,
+            highlights: highlights,
+            posts: posts,
+            next_cursor: "",
+            username: uname,
+            count: 1,
+            items: [StoryItem(pk: pk, media_type: "photo", url: hdPic, thumbnail: hdPic, taken_at: nil, filename: "\(uname)_profile_hd.jpg")]
+        )
     }
 
     private func buildDirectProfileResponse(fromWebProfileUser u: [String: Any], pk: String, fallbackUsername: String) async -> ResolveResponse {
