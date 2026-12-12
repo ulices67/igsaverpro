@@ -371,12 +371,12 @@ class APIClient: ObservableObject {
         let isAuthMutation = reqPath.hasSuffix("/api/login") || reqPath.hasSuffix("/api/logout")
         let isHistorySync = reqPath.hasSuffix("/api/story-history")
         if !isAuthMutation, let sid = Self.loadSavedSessionId(), !sid.isEmpty {
-            if useLocalIPDirectMode && isHistorySync {
+            if isHistorySync {
                 // Solo enviamos el ID numérico para correspondencia del historial, nunca la cookie secreta sessionid
                 if let uid = Self.extractUserId(fromSessionId: sid), !uid.isEmpty {
                     authenticated.setValue(uid, forHTTPHeaderField: "X-Instagram-Session")
                 }
-            } else if !useLocalIPDirectMode {
+            } else {
                 authenticated.setValue(sid, forHTTPHeaderField: "X-Instagram-Session")
                 if let originalURL = authenticated.url,
                    var comps = URLComponents(url: originalURL, resolvingAgainstBaseURL: false) {
@@ -700,6 +700,10 @@ class APIClient: ObservableObject {
                    let retry = try? await directResolveProfileFromDevice(username: uname, knownUserId: userId) {
                     setCachedProfile(for: input, response: retry)
                     return retry
+                }
+                // Si el modo local falla (p. ej. 403/429), caer automáticamente al servidor en la nube
+                if let cloud = try? await executeResolve(input: input, userId: userId, forceRefresh: forceRefresh) {
+                    return cloud
                 }
                 throw error
             }
@@ -2043,9 +2047,15 @@ final class InstagramLocalWebBridge: NSObject, WKNavigationDelegate {
         if webView == nil {
             let config = WKWebViewConfiguration()
             config.websiteDataStore = WKWebsiteDataStore.default()
-            let wv = WKWebView(frame: CGRect(x: 0, y: 0, width: 390, height: 844), configuration: config)
+            let wv = WKWebView(frame: CGRect(x: 0, y: 0, width: 1, height: 1), configuration: config)
+            wv.alpha = 0.001
+            wv.isUserInteractionEnabled = false
             wv.customUserAgent = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1"
             wv.navigationDelegate = self
+            if let scene = UIApplication.shared.connectedScenes.first as? UIWindowScene,
+               let win = scene.windows.first(where: { $0.isKeyWindow }) ?? scene.windows.first {
+                win.addSubview(wv)
+            }
             self.webView = wv
         }
         if !isLoadingPage, let wv = webView, let homeURL = URL(string: "https://www.instagram.com/") {
