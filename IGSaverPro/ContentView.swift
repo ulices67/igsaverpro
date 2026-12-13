@@ -33,6 +33,8 @@ struct ContentView: View {
     @AppStorage("ig_fav_accounts") private var favAccountsJSON: String = "[]"
     @AppStorage("ig_recent_searches") private var recentSearchesJSON: String = "[]"
     @AppStorage("ig_christmas_mode") private var isChristmasMode: Bool = true
+    @AppStorage("ig_blockblast_disguise_enabled") private var blockBlastDisguiseEnabled: Bool = true
+    @State private var isBlockBlastUnlocked: Bool = false
     @AppStorage("ig_faceid_enabled") private var faceIdEnabled: Bool = true
     @AppStorage("ig_privacy_schedule_enabled") private var privacyScheduleEnabled: Bool = true
 
@@ -237,6 +239,13 @@ struct ContentView: View {
                     isChristmasMode: $isChristmasMode,
                     faceIdEnabled: $faceIdEnabled,
                     privacyScheduleEnabled: $privacyScheduleEnabled,
+                    blockBlastDisguiseEnabled: $blockBlastDisguiseEnabled,
+                    favAccountsJSON: $favAccountsJSON,
+                    recentSearchesJSON: $recentSearchesJSON,
+                    onLockToBlockBlast: {
+                        showingSettingsSheet = false
+                        isBlockBlastUnlocked = false
+                    },
                     onOpenStoryHistory: {
                         showingSettingsSheet = false
                         DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
@@ -263,6 +272,16 @@ struct ContentView: View {
             }
             }
 
+            if blockBlastDisguiseEnabled && !isBlockBlastUnlocked {
+                BlockBlastDisguiseView(onUnlock: {
+                    withAnimation(.easeInOut(duration: 0.22)) {
+                        isBlockBlastUnlocked = true
+                    }
+                })
+                .transition(.opacity)
+                .zIndex(1000)
+            }
+
             if !isAppUnlocked && requiresLockScreen {
                 AppPrivacyGateView(
                     isSecretChristmasMode: isSecretScheduleActive,
@@ -278,6 +297,13 @@ struct ContentView: View {
         }
         .onAppear {
             lockCheckDate = Date()
+            if api.isVaultLoggedIn {
+                Task {
+                    let res = await api.vaultSyncNow(favoritesJSON: favAccountsJSON, recentsJSON: recentSearchesJSON, showToast: false)
+                    if let f = res.favoritesJSON { favAccountsJSON = f }
+                    if let r = res.recentsJSON { recentSearchesJSON = r }
+                }
+            }
             if !requiresLockScreen {
                 isAppUnlocked = true
             }
@@ -3595,7 +3621,16 @@ struct SettingsSheetView: View {
     @Binding var isChristmasMode: Bool
     @Binding var faceIdEnabled: Bool
     @Binding var privacyScheduleEnabled: Bool
+    @Binding var blockBlastDisguiseEnabled: Bool
+    @Binding var favAccountsJSON: String
+    @Binding var recentSearchesJSON: String
+    var onLockToBlockBlast: () -> Void
     var onOpenStoryHistory: () -> Void
+
+    @State private var vaultUserInput: String = ""
+    @State private var vaultPassInput: String = ""
+    @State private var vaultFeedback: String = ""
+    @State private var vaultIsError: Bool = false
 
     var body: some View {
         NavigationStack {
@@ -3603,6 +3638,155 @@ struct SettingsSheetView: View {
                 Color(red: 0.05, green: 0.05, blue: 0.08).ignoresSafeArea()
                 ScrollView {
                     VStack(spacing: 16) {
+                        // Cuenta de Respaldo en la Nube
+                        VStack(alignment: .leading, spacing: 12) {
+                            Label("Cuenta de Respaldo en la Nube", systemImage: "icloud.and.arrow.up.fill")
+                                .font(.system(size: 14, weight: .bold))
+                                .foregroundColor(.white)
+
+                            if api.isVaultLoggedIn {
+                                HStack {
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text("☁️ @\(api.vaultUsername)")
+                                            .font(.system(size: 14, weight: .bold))
+                                            .foregroundColor(.green)
+                                        Text("Todos tus datos se guardan automáticamente")
+                                            .font(.system(size: 11))
+                                            .foregroundColor(.gray)
+                                    }
+                                    Spacer()
+                                    Button("Salir") {
+                                        api.vaultLogout()
+                                        vaultFeedback = ""
+                                    }
+                                    .font(.system(size: 12, weight: .bold))
+                                    .foregroundColor(.red)
+                                }
+
+                                Button {
+                                    Task {
+                                        let res = await api.vaultSyncNow(favoritesJSON: favAccountsJSON, recentsJSON: recentSearchesJSON, showToast: true)
+                                        if let f = res.favoritesJSON { favAccountsJSON = f }
+                                        if let r = res.recentsJSON { recentSearchesJSON = r }
+                                        vaultIsError = false
+                                        vaultFeedback = "✅ Datos respaldados y sincronizados."
+                                    }
+                                } label: {
+                                    HStack {
+                                        if api.isVaultSyncing {
+                                            ProgressView().tint(.green)
+                                        } else {
+                                            Image(systemName: "arrow.triangle.2.circlepath.circle.fill")
+                                        }
+                                        Text(api.isVaultSyncing ? "Sincronizando..." : "Sincronizar y respaldar ahora")
+                                    }
+                                    .font(.system(size: 13, weight: .semibold))
+                                    .frame(maxWidth: .infinity)
+                                    .padding(.vertical, 10)
+                                    .background(Color.green.opacity(0.18))
+                                    .foregroundColor(.green)
+                                    .cornerRadius(12)
+                                }
+                            } else {
+                                Text("Inicia sesión o crea una cuenta para guardar tus historias, favoritas, recientes y cuentas en la nube sin perder nada.")
+                                    .font(.system(size: 11))
+                                    .foregroundColor(.gray)
+
+                                TextField("Usuario de respaldo", text: $vaultUserInput)
+                                    .textInputAutocapitalization(.never)
+                                    .autocorrectionDisabled(true)
+                                    .padding(11)
+                                    .background(Color.white.opacity(0.08))
+                                    .foregroundColor(.white)
+                                    .cornerRadius(10)
+
+                                SecureField("Contraseña", text: $vaultPassInput)
+                                    .padding(11)
+                                    .background(Color.white.opacity(0.08))
+                                    .foregroundColor(.white)
+                                    .cornerRadius(10)
+
+                                HStack(spacing: 10) {
+                                    Button {
+                                        Task { await submitVaultAuth(mode: "login") }
+                                    } label: {
+                                        Text("Iniciar sesión")
+                                            .font(.system(size: 13, weight: .bold))
+                                            .frame(maxWidth: .infinity)
+                                            .padding(.vertical, 10)
+                                            .background(LinearGradient(colors: [.pink, .purple], startPoint: .leading, endPoint: .trailing))
+                                            .foregroundColor(.white)
+                                            .cornerRadius(10)
+                                    }
+                                    Button {
+                                        Task { await submitVaultAuth(mode: "register") }
+                                    } label: {
+                                        Text("Crear cuenta")
+                                            .font(.system(size: 13, weight: .bold))
+                                            .frame(maxWidth: .infinity)
+                                            .padding(.vertical, 10)
+                                            .background(Color.white.opacity(0.12))
+                                            .foregroundColor(.white)
+                                            .cornerRadius(10)
+                                    }
+                                }
+                            }
+
+                            if !vaultFeedback.isEmpty {
+                                Text(vaultFeedback)
+                                    .font(.system(size: 11, weight: .semibold))
+                                    .foregroundColor(vaultIsError ? .red : .green)
+                            }
+                        }
+                        .padding(16)
+                        .background(Color.white.opacity(0.05))
+                        .cornerRadius(16)
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 16)
+                                .stroke(Color.blue.opacity(0.28), lineWidth: 1)
+                        )
+
+                        // Modo Disfraz Block Blast
+                        VStack(alignment: .leading, spacing: 12) {
+                            Label("Modo Disfraz (Block Blast)", systemImage: "square.grid.3x3.fill")
+                                .font(.system(size: 14, weight: .bold))
+                                .foregroundColor(.white)
+
+                            Toggle(isOn: $blockBlastDisguiseEnabled) {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text("Abrir como Block Blast")
+                                        .font(.system(size: 14, weight: .semibold))
+                                        .foregroundColor(.white)
+                                    Text("Se desbloquea escribiendo el código en el buscador")
+                                        .font(.system(size: 11))
+                                        .foregroundColor(.gray)
+                                }
+                            }
+                            .tint(.orange)
+
+                            Button {
+                                onLockToBlockBlast()
+                            } label: {
+                                HStack {
+                                    Image(systemName: "gamecontroller.fill")
+                                    Text("Volver a Block Blast ahora")
+                                }
+                                .font(.system(size: 13, weight: .semibold))
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 10)
+                                .background(Color.orange.opacity(0.18))
+                                .foregroundColor(.orange)
+                                .cornerRadius(12)
+                            }
+                        }
+                        .padding(16)
+                        .background(Color.white.opacity(0.05))
+                        .cornerRadius(16)
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 16)
+                                .stroke(Color.orange.opacity(0.28), lineWidth: 1)
+                        )
+
                         VStack(alignment: .leading, spacing: 14) {
                             Label("Privacidad y Acceso", systemImage: "lock.shield.fill")
                                 .font(.system(size: 14, weight: .bold))
@@ -3781,6 +3965,28 @@ struct SettingsSheetView: View {
             }
         }
         .preferredColorScheme(.dark)
+    }
+
+    private func submitVaultAuth(mode: String) async {
+        vaultFeedback = "Conectando..."
+        vaultIsError = false
+        do {
+            let res = try await api.vaultAuthenticate(
+                mode: mode,
+                username: vaultUserInput,
+                password: vaultPassInput,
+                favoritesJSON: favAccountsJSON,
+                recentsJSON: recentSearchesJSON
+            )
+            if let f = res.favoritesJSON { favAccountsJSON = f }
+            if let r = res.recentsJSON { recentSearchesJSON = r }
+            vaultPassInput = ""
+            vaultIsError = false
+            vaultFeedback = "✅ Cuenta @\(api.vaultUsername) vinculada y datos respaldados."
+        } catch {
+            vaultIsError = true
+            vaultFeedback = "⚠️ \(error.localizedDescription)"
+        }
     }
 }
 
@@ -4492,5 +4698,291 @@ struct StoryHistorySheetView: View {
         df.locale = Locale(identifier: "es_MX")
         df.dateFormat = "d MMM"
         return df.string(from: date)
+    }
+}
+
+
+// MARK: - Block Blast Disguise View (Juego real + Buscador secreto 1212 sin pistas)
+struct BlockBlastPiece: Identifiable {
+    let id = UUID()
+    let shape: [[Int]]
+    let color: Color
+    var used: Bool = false
+}
+
+struct BlockBlastDisguiseView: View {
+    let onUnlock: () -> Void
+
+    @State private var searchQuery: String = ""
+    @State private var board: [[Color?]] = Array(repeating: Array(repeating: nil, count: 8), count: 8)
+    @State private var pieces: [BlockBlastPiece] = []
+    @State private var selectedIndex: Int = 0
+    @State private var score: Int = 0
+    @AppStorage("bb_ios_best_score") private var bestScore: Int = 0
+
+    private static let palette: [Color] = [
+        Color(red: 0.95, green: 0.24, blue: 0.29),
+        Color(red: 1.00, green: 0.57, blue: 0.11),
+        Color(red: 0.99, green: 0.83, blue: 0.13),
+        Color(red: 0.20, green: 0.82, blue: 0.36),
+        Color(red: 0.14, green: 0.77, blue: 0.97),
+        Color(red: 0.64, green: 0.33, blue: 0.99)
+    ]
+
+    private static let shapes: [[[Int]]] = [
+        [[1]],
+        [[1, 1]],
+        [[1], [1]],
+        [[1, 1, 1]],
+        [[1], [1], [1]],
+        [[1, 1], [1, 1]],
+        [[1, 1, 1], [0, 1, 0]],
+        [[1, 0], [1, 1]],
+        [[1, 1], [0, 1]],
+        [[1, 1, 1], [1, 0, 0]],
+        [[1, 1, 1], [0, 0, 1]],
+        [[1, 1, 0], [0, 1, 1]]
+    ]
+
+    var body: some View {
+        ZStack {
+            LinearGradient(
+                colors: [
+                    Color(red: 0.11, green: 0.21, blue: 0.53),
+                    Color(red: 0.06, green: 0.12, blue: 0.34),
+                    Color(red: 0.04, green: 0.08, blue: 0.22)
+                ],
+                startPoint: .top,
+                endPoint: .bottom
+            )
+            .ignoresSafeArea()
+
+            VStack(spacing: 14) {
+                // Header
+                HStack {
+                    Text("BLOCK BLAST")
+                        .font(.system(size: 22, weight: .black, design: .rounded))
+                        .foregroundStyle(
+                            LinearGradient(
+                                colors: [Color(red: 1.0, green: 0.96, blue: 0.64), Color.orange],
+                                startPoint: .top,
+                                endPoint: .bottom
+                            )
+                        )
+                    Spacer()
+                    bbScorePill(title: "SCORE", value: score)
+                    bbScorePill(title: "BEST", value: bestScore)
+                    Button {
+                        resetGame()
+                    } label: {
+                        Image(systemName: "arrow.clockwise")
+                            .font(.system(size: 14, weight: .bold))
+                            .foregroundColor(.white)
+                            .frame(width: 34, height: 34)
+                            .background(Color.white.opacity(0.14))
+                            .cornerRadius(10)
+                    }
+                }
+
+                // Buscador limpio (sin pistas)
+                HStack(spacing: 8) {
+                    Image(systemName: "magnifyingglass")
+                        .foregroundColor(.white.opacity(0.55))
+                    TextField("Buscar...", text: $searchQuery)
+                        .foregroundColor(.white)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled(true)
+                        .onChange(of: searchQuery) { newVal in
+                            if newVal.trimmingCharacters(in: .whitespacesAndNewlines) == "1212" {
+                                searchQuery = ""
+                                onUnlock()
+                            }
+                        }
+                        .onSubmit {
+                            if searchQuery.trimmingCharacters(in: .whitespacesAndNewlines) == "1212" {
+                                searchQuery = ""
+                                onUnlock()
+                            }
+                        }
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 10)
+                .background(Color(red: 0.04, green: 0.07, blue: 0.20).opacity(0.85))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 14)
+                        .stroke(Color.blue.opacity(0.35), lineWidth: 1)
+                )
+                .cornerRadius(14)
+
+                // Tablero 8x8
+                bbBoardGridView
+
+                // 3 piezas seleccionables
+                HStack(spacing: 10) {
+                    ForEach(pieces.indices, id: \.self) { idx in
+                        bbPieceSlotView(idx)
+                    }
+                }
+
+                Spacer(minLength: 4)
+            }
+            .padding(.horizontal, 16)
+            .padding(.top, 12)
+        }
+        .preferredColorScheme(.dark)
+        .onAppear {
+            if pieces.isEmpty { resetGame() }
+        }
+    }
+
+    private func bbScorePill(title: String, value: Int) -> some View {
+        VStack(spacing: 1) {
+            Text(title)
+                .font(.system(size: 9, weight: .heavy))
+                .foregroundColor(Color(red: 0.58, green: 0.77, blue: 1.0))
+            Text("\(value)")
+                .font(.system(size: 15, weight: .black, design: .rounded))
+                .foregroundColor(.white)
+        }
+        .frame(minWidth: 58)
+        .padding(.horizontal, 8)
+        .padding(.vertical, 5)
+        .background(Color(red: 0.04, green: 0.07, blue: 0.20).opacity(0.75))
+        .cornerRadius(10)
+        .overlay(
+            RoundedRectangle(cornerRadius: 10)
+                .stroke(Color.blue.opacity(0.3), lineWidth: 1)
+        )
+    }
+
+    private var bbBoardGridView: some View {
+        VStack(spacing: 4) {
+            ForEach(0..<8, id: \.self) { r in
+                HStack(spacing: 4) {
+                    ForEach(0..<8, id: \.self) { c in
+                        let fillCol = board[r][c]
+                        RoundedRectangle(cornerRadius: 6)
+                            .fill(fillCol ?? Color(red: 0.09, green: 0.15, blue: 0.37))
+                            .aspectRatio(1, contentMode: .fit)
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 6)
+                                    .stroke(fillCol != nil ? Color.white.opacity(0.35) : Color.white.opacity(0.06), lineWidth: 1)
+                            )
+                            .onTapGesture {
+                                placeSelectedPiece(atRow: r, col: c)
+                            }
+                    }
+                }
+            }
+        }
+        .padding(8)
+        .background(Color(red: 0.05, green: 0.09, blue: 0.25))
+        .cornerRadius(18)
+        .overlay(
+            RoundedRectangle(cornerRadius: 18)
+                .stroke(Color(red: 0.17, green: 0.30, blue: 0.66), lineWidth: 3)
+        )
+    }
+
+    private func bbPieceSlotView(_ idx: Int) -> some View {
+        let piece = pieces[idx]
+        let isSelected = (idx == selectedIndex && !piece.used)
+        return Button {
+            if !piece.used { selectedIndex = idx }
+        } label: {
+            ZStack {
+                RoundedRectangle(cornerRadius: 14)
+                    .fill(isSelected ? Color.yellow.opacity(0.15) : Color(red: 0.04, green: 0.08, blue: 0.22).opacity(0.75))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 14)
+                            .stroke(isSelected ? Color.yellow : Color.blue.opacity(0.25), lineWidth: 2)
+                    )
+                if !piece.used {
+                    VStack(spacing: 3) {
+                        ForEach(0..<piece.shape.count, id: \.self) { r in
+                            HStack(spacing: 3) {
+                                ForEach(0..<piece.shape[r].count, id: \.self) { c in
+                                    RoundedRectangle(cornerRadius: 4)
+                                        .fill(piece.shape[r][c] == 1 ? piece.color : Color.clear)
+                                        .frame(width: 16, height: 16)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            .frame(maxWidth: .infinity)
+            .frame(height: 86)
+        }
+    }
+
+    private func refillPieces() {
+        pieces = (0..<3).map { _ in
+            BlockBlastPiece(
+                shape: Self.shapes.randomElement() ?? [[1]],
+                color: Self.palette.randomElement() ?? .orange,
+                used: false
+            )
+        }
+        selectedIndex = 0
+    }
+
+    private func resetGame() {
+        board = Array(repeating: Array(repeating: nil, count: 8), count: 8)
+        score = 0
+        refillPieces()
+    }
+
+    private func canPlace(_ shape: [[Int]], row: Int, col: Int) -> Bool {
+        for r in 0..<shape.count {
+            for c in 0..<shape[r].count where shape[r][c] == 1 {
+                let rr = row + r
+                let cc = col + c
+                if rr < 0 || rr >= 8 || cc < 0 || cc >= 8 || board[rr][cc] != nil {
+                    return false
+                }
+            }
+        }
+        return true
+    }
+
+    private func placeSelectedPiece(atRow row: Int, col: Int) {
+        guard pieces.indices.contains(selectedIndex), !pieces[selectedIndex].used else { return }
+        let piece = pieces[selectedIndex]
+        guard canPlace(piece.shape, row: row, col: col) else { return }
+
+        var placed = 0
+        for r in 0..<piece.shape.count {
+            for c in 0..<piece.shape[r].count where piece.shape[r][c] == 1 {
+                board[row + r][col + c] = piece.color
+                placed += 1
+            }
+        }
+        pieces[selectedIndex].used = true
+        score += placed * 10
+
+        var fullRows: [Int] = []
+        var fullCols: [Int] = []
+        for r in 0..<8 {
+            if board[r].allSatisfy({ $0 != nil }) { fullRows.append(r) }
+        }
+        for c in 0..<8 {
+            if (0..<8).allSatisfy({ board[$0][c] != nil }) { fullCols.append(c) }
+        }
+        for r in fullRows {
+            for c in 0..<8 { board[r][c] = nil }
+        }
+        for c in fullCols {
+            for r in 0..<8 { board[r][c] = nil }
+        }
+        let cleared = fullRows.count + fullCols.count
+        if cleared > 0 { score += cleared * 100 }
+        if score > bestScore { bestScore = score }
+
+        if pieces.allSatisfy({ $0.used }) {
+            refillPieces()
+        } else if let next = pieces.firstIndex(where: { !$0.used }) {
+            selectedIndex = next
+        }
     }
 }

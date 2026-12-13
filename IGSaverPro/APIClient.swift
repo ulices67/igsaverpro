@@ -19,6 +19,8 @@ class APIClient: ObservableObject {
     @Published var storyHistory: [StoryHistoryEntry] = []
     @Published var autoSaveViewedStories: Bool = true
     @Published var useLocalIPDirectMode: Bool = true
+    @Published var vaultUsername: String = ""
+    @Published var isVaultSyncing: Bool = false
     static let cloudWorkerURL = "https://igsaver-cloud.societext.workers.dev"
     static let fallbackOriginURL = "https://igsaver-origin.onrender.com"
 
@@ -30,6 +32,8 @@ class APIClient: ObservableObject {
     private static let autoSaveStoriesDefaultsKey = "ig_auto_save_viewed_stories"
     private static let localIPModeDefaultsKey = "ig_use_local_ip_direct_mode"
     private static let webCookiesDefaultsKey = "ig_web_cookies_jar_v1"
+    private static let vaultUsernameKey = "ig_vault_username"
+    private static let vaultSyncTokenKey = "ig_vault_sync_token"
 
     // Caché en memoria para perfiles (0ms respuesta instantánea al re-visitar)
     private var profileCache: [String: (response: ResolveResponse, timestamp: Date)] = [:]
@@ -66,6 +70,7 @@ class APIClient: ObservableObject {
         } else {
             self.useLocalIPDirectMode = UserDefaults.standard.bool(forKey: Self.localIPModeDefaultsKey)
         }
+        self.vaultUsername = UserDefaults.standard.string(forKey: Self.vaultUsernameKey) ?? ""
         Task {
             _ = await self.relinkSessionSilentlyFromDevice(showToast: false)
             await self.syncStoryHistoryWithServer()
@@ -2025,8 +2030,162 @@ class APIClient: ObservableObject {
             )
         }
     }
-}
+    // MARK: - Cuenta de Respaldo en la Nube (Cloud Vault — Guarda Todos los Datos)
+    var isVaultLoggedIn: Bool {
+        !vaultUsername.isEmpty && !(UserDefaults.standard.string(forKey: Self.vaultSyncTokenKey) ?? "").isEmpty
+    }
 
+    private func buildVaultBackupDict(favoritesJSON: String, recentsJSON: String) -> [String: Any] {
+        let favs = (try? JSONSerialization.jsonObject(with: Data(favoritesJSON.utf8)) as? [[String: Any]]) ?? []
+        let recs = (try? JSONSerialization.jsonObject(with: Data(recentsJSON.utf8)) as? [[String: Any]]) ?? []
+        let igAccs: [[String: Any]] = savedAccounts.map { acc in
+            [
+                "username": acc.username,
+                "sessionid": acc.sessionid,
+                "full_name": acc.full_name,
+                "profile_pic_url": acc.profile_pic_url
+            ]
+        }
+        let storiesArr: [[String: Any]] = storyHistory.map { rec in
+            let s = ServerStoryHistoryRecord(from: rec)
+            return [
+                "id": s.id, "username": s.username, "profile_pic": s.profile_pic,
+                "url": s.url, "thumbnail": s.thumbnail, "media_type": s.media_type,
+                "filename": s.filename, "taken_at": s.taken_at, "source_type": s.source_type,
+                "highlight_title": s.highlight_title, "highlight_id": s.highlight_id,
+                "viewed": s.viewed, "downloaded": s.downloaded,
+                "viewed_at": s.viewed_at, "downloaded_at": s.downloaded_at, "updated_at": s.updated_at
+            ]
+        }
+        return [
+            "story_history": storiesArr,
+            "favorites": favs,
+            "recent_searches": recs,
+            "saved_ig_accounts": igAccs,
+            "settings": [
+                "auto_save_stories": autoSaveViewedStories,
+                "local_ip_mode": useLocalIPDirectMode
+            ]
+        ]
+    }
+
+    private func applyVaultBackupDict(_ backup: [String: Any]) -> (favoritesJSON: String?, recentsJSON: String?) {
+        if let rawStories = backup["story_history"] as? [[String: Any]],
+           let data = try? JSONSerialization.data(withJSONObject: rawStories),
+           let decoded = try? JSONDecoder().decode([ServerStoryHistoryRecord].self, from: data) {
+            self.storyHistory = decoded.map { $0.toLocalEntry() }
+            self.persistStoryHistory()
+        }
+        if let rawIg = backup["saved_ig_accounts"] as? [[String: Any]] {
+            for item in rawIg {
+                if let u = item["username"] as? String, !u.isEmpty,
+                   let sid = item["sessionid"] as? String, !sid.isEmpty {
+                    addOrUpdateSavedAccount(
+                        username: u,
+                        sessionid: sid,
+                        fullName: (item["full_name"] as? String) ?? u,
+                        profilePic: (item["profile_pic_url"] as? String) ?? ""
+                    )
+                }
+            }
+        }
+        var favStr: String? = nil
+        if let favs = backup["favorites"] as? [[String: Any]],
+           let d = try? JSONSerialization.data(withJSONObject: favs),
+           let s = String(data: d, encoding: .utf8) {
+            favStr = s
+        }
+        var recStr: String? = nil
+        if let recs = backup["recent_searches"] as? [[String: Any]],
+           let d = try? JSONSerialization.data(withJSONObject: recs),
+           let s = String(data: d, encoding: .utf8) {
+            recStr = s
+        }
+        return (favStr, recStr)
+    }
+
+    func vaultAuthenticate(
+        mode: String,
+        username: String,
+        password: String,
+        favoritesJSON: String,
+        recentsJSON: String
+    ) async throws -> (favoritesJSON: String?, recentsJSON: String?) {
+        isVaultSyncing = true
+        defer { isVaultSyncing = false }
+
+        let cleanUser = username.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let payload: [String: Any] = [
+            "username": cleanUser,
+            "password": password,
+            "backup": buildVaultBackupDict(favoritesJSON: favoritesJSON, recentsJSON: recentsJSON)
+        ]
+        guard let body = try? JSONSerialization.data(withJSONObject: payload),
+              let url = URL(string: "\(serverURL)/api/vault/\(mode)") else {
+            throw URLError(.badURL)
+        }
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = body
+
+        let (data, _) = try await requestData(for: req)
+        guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let uname = json["username"] as? String,
+              let token = json["sync_token"] as? String else {
+            throw NSError(domain: "IGVault", code: 500, userInfo: [NSLocalizedDescriptionKey: "Respuesta inválida del servidor."])
+        }
+        UserDefaults.standard.set(uname, forKey: Self.vaultUsernameKey)
+        UserDefaults.standard.set(token, forKey: Self.vaultSyncTokenKey)
+        self.vaultUsername = uname
+
+        var mergedResult: (String?, String?) = (nil, nil)
+        if let backup = json["backup"] as? [String: Any] {
+            mergedResult = applyVaultBackupDict(backup)
+        }
+        toastMessage = "✅ Cuenta @\(uname) conectada y datos guardados en la nube."
+        return mergedResult
+    }
+
+    func vaultSyncNow(
+        favoritesJSON: String,
+        recentsJSON: String,
+        showToast: Bool = true
+    ) async -> (favoritesJSON: String?, recentsJSON: String?) {
+        guard isVaultLoggedIn,
+              let token = UserDefaults.standard.string(forKey: Self.vaultSyncTokenKey),
+              let url = URL(string: "\(serverURL)/api/vault/sync") else { return (nil, nil) }
+        isVaultSyncing = true
+        defer { isVaultSyncing = false }
+
+        let payload: [String: Any] = [
+            "username": vaultUsername,
+            "sync_token": token,
+            "backup": buildVaultBackupDict(favoritesJSON: favoritesJSON, recentsJSON: recentsJSON)
+        ]
+        guard let body = try? JSONSerialization.data(withJSONObject: payload) else { return (nil, nil) }
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = body
+
+        if let (data, _) = try? await requestData(for: req),
+           let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+           let backup = json["backup"] as? [String: Any] {
+            let merged = applyVaultBackupDict(backup)
+            if showToast { toastMessage = "☁️ Todos tus datos fueron respaldados en la nube." }
+            return merged
+        }
+        return (nil, nil)
+    }
+
+    func vaultLogout() {
+        UserDefaults.standard.removeObject(forKey: Self.vaultUsernameKey)
+        UserDefaults.standard.removeObject(forKey: Self.vaultSyncTokenKey)
+        vaultUsername = ""
+        toastMessage = "Sesión de respaldo cerrada."
+    }
+}
 
 // MARK: - Bridge WKWebView Local (Misma IP, TLS real de Safari y cookies persistentes de instagram.com)
 @MainActor
