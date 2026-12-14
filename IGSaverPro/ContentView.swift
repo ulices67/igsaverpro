@@ -4702,31 +4702,98 @@ struct StoryHistorySheetView: View {
 }
 
 
-// MARK: - Block Blast Disguise View (Juego real + Buscador secreto 1212 sin pistas)
+// MARK: - Block Blast AAA Disguise View (Drag & Drop nativo, bloques 3D, combos, háptica + buscador 1212)
+struct BlockBlastGemStyle: Equatable {
+    let top: Color
+    let bottom: Color
+    let glow: Color
+}
+
 struct BlockBlastPiece: Identifiable {
     let id = UUID()
     let shape: [[Int]]
-    let color: Color
+    let style: BlockBlastGemStyle
     var used: Bool = false
+}
+
+struct BlockBlastGemCell: View {
+    let style: BlockBlastGemStyle
+    var cornerRadius: CGFloat = 6
+
+    var body: some View {
+        ZStack {
+            RoundedRectangle(cornerRadius: cornerRadius)
+                .fill(
+                    LinearGradient(
+                        colors: [style.top, style.bottom],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    )
+                )
+            // Inner 3D beveled facet
+            RoundedRectangle(cornerRadius: max(3, cornerRadius - 2))
+                .fill(
+                    LinearGradient(
+                        colors: [Color.white.opacity(0.28), Color.black.opacity(0.18)],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    )
+                )
+                .padding(4)
+            // Top glossy specular strip
+            VStack {
+                Capsule()
+                    .fill(Color.white.opacity(0.45))
+                    .frame(height: 3)
+                    .padding(.horizontal, 6)
+                    .padding(.top, 3)
+                Spacer()
+            }
+            // Crisp bevel border
+            RoundedRectangle(cornerRadius: cornerRadius)
+                .strokeBorder(
+                    LinearGradient(
+                        colors: [Color.white.opacity(0.6), Color.black.opacity(0.38)],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    ),
+                    lineWidth: 1.4
+                )
+        }
+        .shadow(color: Color.black.opacity(0.35), radius: 2, x: 0, y: 2)
+    }
 }
 
 struct BlockBlastDisguiseView: View {
     let onUnlock: () -> Void
 
     @State private var searchQuery: String = ""
-    @State private var board: [[Color?]] = Array(repeating: Array(repeating: nil, count: 8), count: 8)
+    @State private var board: [[BlockBlastGemStyle?]] = Array(repeating: Array(repeating: nil, count: 8), count: 8)
     @State private var pieces: [BlockBlastPiece] = []
     @State private var selectedIndex: Int = 0
     @State private var score: Int = 0
+    @State private var scoreBump: Bool = false
+    @State private var comboCount: Int = 0
+    @State private var isGameOver: Bool = false
     @AppStorage("bb_ios_best_score") private var bestScore: Int = 0
 
-    private static let palette: [Color] = [
-        Color(red: 0.95, green: 0.24, blue: 0.29),
-        Color(red: 1.00, green: 0.57, blue: 0.11),
-        Color(red: 0.99, green: 0.83, blue: 0.13),
-        Color(red: 0.20, green: 0.82, blue: 0.36),
-        Color(red: 0.14, green: 0.77, blue: 0.97),
-        Color(red: 0.64, green: 0.33, blue: 0.99)
+    // Drag & drop + preview + blast state
+    @State private var boardFrame: CGRect = .zero
+    @State private var draggingIndex: Int? = nil
+    @State private var dragLocation: CGPoint = .zero
+    @State private var hoverAnchor: (row: Int, col: Int)? = nil
+    @State private var blastingCells: Set<String> = []
+    @State private var calloutTitle: String = ""
+    @State private var calloutPoints: String = ""
+    @State private var showCallout: Bool = false
+
+    private static let palettes: [BlockBlastGemStyle] = [
+        BlockBlastGemStyle(top: Color(red: 1.00, green: 0.39, blue: 0.43), bottom: Color(red: 0.88, green: 0.11, blue: 0.28), glow: .red),
+        BlockBlastGemStyle(top: Color(red: 1.00, green: 0.70, blue: 0.28), bottom: Color(red: 0.92, green: 0.35, blue: 0.05), glow: .orange),
+        BlockBlastGemStyle(top: Color(red: 0.99, green: 0.88, blue: 0.28), bottom: Color(red: 0.91, green: 0.68, blue: 0.03), glow: .yellow),
+        BlockBlastGemStyle(top: Color(red: 0.29, green: 0.87, blue: 0.50), bottom: Color(red: 0.09, green: 0.64, blue: 0.29), glow: .green),
+        BlockBlastGemStyle(top: Color(red: 0.22, green: 0.74, blue: 0.97), bottom: Color(red: 0.01, green: 0.52, blue: 0.78), glow: .cyan),
+        BlockBlastGemStyle(top: Color(red: 0.75, green: 0.52, blue: 0.99), bottom: Color(red: 0.49, green: 0.23, blue: 0.93), glow: .purple)
     ]
 
     private static let shapes: [[[Int]]] = [
@@ -4735,184 +4802,437 @@ struct BlockBlastDisguiseView: View {
         [[1], [1]],
         [[1, 1, 1]],
         [[1], [1], [1]],
+        [[1, 1, 1, 1]],
+        [[1], [1], [1], [1]],
         [[1, 1], [1, 1]],
+        [[1, 1, 1], [1, 1, 1], [1, 1, 1]],
         [[1, 1, 1], [0, 1, 0]],
+        [[0, 1, 0], [1, 1, 1]],
         [[1, 0], [1, 1]],
+        [[0, 1], [1, 1]],
+        [[1, 1], [1, 0]],
         [[1, 1], [0, 1]],
         [[1, 1, 1], [1, 0, 0]],
         [[1, 1, 1], [0, 0, 1]],
-        [[1, 1, 0], [0, 1, 1]]
+        [[1, 0, 0], [1, 1, 1]],
+        [[0, 0, 1], [1, 1, 1]],
+        [[1, 1, 0], [0, 1, 1]],
+        [[0, 1, 1], [1, 1, 0]]
     ]
 
     var body: some View {
         ZStack {
-            LinearGradient(
-                colors: [
-                    Color(red: 0.11, green: 0.21, blue: 0.53),
-                    Color(red: 0.06, green: 0.12, blue: 0.34),
-                    Color(red: 0.04, green: 0.08, blue: 0.22)
-                ],
-                startPoint: .top,
-                endPoint: .bottom
-            )
-            .ignoresSafeArea()
+            bbBackgroundView
 
-            VStack(spacing: 14) {
-                // Header
-                HStack {
-                    Text("BLOCK BLAST")
-                        .font(.system(size: 22, weight: .black, design: .rounded))
-                        .foregroundStyle(
-                            LinearGradient(
-                                colors: [Color(red: 1.0, green: 0.96, blue: 0.64), Color.orange],
-                                startPoint: .top,
-                                endPoint: .bottom
-                            )
-                        )
-                    Spacer()
-                    bbScorePill(title: "SCORE", value: score)
-                    bbScorePill(title: "BEST", value: bestScore)
-                    Button {
-                        resetGame()
-                    } label: {
-                        Image(systemName: "arrow.clockwise")
-                            .font(.system(size: 14, weight: .bold))
-                            .foregroundColor(.white)
-                            .frame(width: 34, height: 34)
-                            .background(Color.white.opacity(0.14))
-                            .cornerRadius(10)
+            VStack(spacing: 12) {
+                bbTopHeaderView
+                bbSearchBarView
+
+                ZStack {
+                    bbBoardGridView
+                    if showCallout {
+                        bbCalloutOverlayView
+                    }
+                    if isGameOver {
+                        bbGameOverOverlayView
                     }
                 }
 
-                // Buscador limpio (sin pistas)
-                HStack(spacing: 8) {
-                    Image(systemName: "magnifyingglass")
-                        .foregroundColor(.white.opacity(0.55))
-                    TextField("Buscar...", text: $searchQuery)
-                        .foregroundColor(.white)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled(true)
-                        .onChange(of: searchQuery) { newVal in
-                            if newVal.trimmingCharacters(in: .whitespacesAndNewlines) == "1212" {
-                                searchQuery = ""
-                                onUnlock()
-                            }
-                        }
-                        .onSubmit {
-                            if searchQuery.trimmingCharacters(in: .whitespacesAndNewlines) == "1212" {
-                                searchQuery = ""
-                                onUnlock()
-                            }
-                        }
-                }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 10)
-                .background(Color(red: 0.04, green: 0.07, blue: 0.20).opacity(0.85))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 14)
-                        .stroke(Color.blue.opacity(0.35), lineWidth: 1)
-                )
-                .cornerRadius(14)
-
-                // Tablero 8x8
-                bbBoardGridView
-
-                // 3 piezas seleccionables
-                HStack(spacing: 10) {
-                    ForEach(pieces.indices, id: \.self) { idx in
-                        bbPieceSlotView(idx)
-                    }
-                }
-
+                bbPiecesTrayView
                 Spacer(minLength: 4)
             }
             .padding(.horizontal, 16)
-            .padding(.top, 12)
+            .padding(.top, 10)
+
+            // Floating dragged piece above thumb
+            if let dIdx = draggingIndex, pieces.indices.contains(dIdx), !pieces[dIdx].used {
+                bbFloatingDraggedPiece(pieces[dIdx])
+            }
         }
+        .coordinateSpace(name: "bbGameSpace")
         .preferredColorScheme(.dark)
         .onAppear {
             if pieces.isEmpty { resetGame() }
         }
     }
 
-    private func bbScorePill(title: String, value: Int) -> some View {
-        VStack(spacing: 1) {
-            Text(title)
-                .font(.system(size: 9, weight: .heavy))
-                .foregroundColor(Color(red: 0.58, green: 0.77, blue: 1.0))
-            Text("\(value)")
-                .font(.system(size: 15, weight: .black, design: .rounded))
-                .foregroundColor(.white)
+    private var bbBackgroundView: some View {
+        ZStack {
+            LinearGradient(
+                colors: [
+                    Color(red: 0.11, green: 0.24, blue: 0.61),
+                    Color(red: 0.07, green: 0.14, blue: 0.40),
+                    Color(red: 0.04, green: 0.08, blue: 0.23)
+                ],
+                startPoint: .top,
+                endPoint: .bottom
+            )
+            RadialGradient(
+                colors: [Color.blue.opacity(0.32), Color.clear],
+                center: .topLeading,
+                startRadius: 20,
+                endRadius: 340
+            )
+            RadialGradient(
+                colors: [Color.purple.opacity(0.22), Color.clear],
+                center: .bottomTrailing,
+                startRadius: 20,
+                endRadius: 340
+            )
         }
-        .frame(minWidth: 58)
-        .padding(.horizontal, 8)
-        .padding(.vertical, 5)
-        .background(Color(red: 0.04, green: 0.07, blue: 0.20).opacity(0.75))
-        .cornerRadius(10)
-        .overlay(
-            RoundedRectangle(cornerRadius: 10)
-                .stroke(Color.blue.opacity(0.3), lineWidth: 1)
-        )
+        .ignoresSafeArea()
+    }
+
+    private var bbTopHeaderView: some View {
+        HStack {
+            HStack(spacing: 6) {
+                Text("👑")
+                    .font(.system(size: 16))
+                Text("\(bestScore)")
+                    .font(.system(size: 16, weight: .black, design: .rounded))
+                    .foregroundColor(Color(red: 0.99, green: 0.88, blue: 0.28))
+                    .monospacedDigit()
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 7)
+            .background(Color(red: 0.04, green: 0.07, blue: 0.21).opacity(0.72))
+            .overlay(RoundedRectangle(cornerRadius: 14).stroke(Color.yellow.opacity(0.35), lineWidth: 1))
+            .cornerRadius(14)
+
+            Spacer()
+
+            Text("\(score)")
+                .font(.system(size: 34, weight: .black, design: .rounded))
+                .foregroundColor(scoreBump ? Color(red: 1.0, green: 0.96, blue: 0.64) : .white)
+                .monospacedDigit()
+                .scaleEffect(scoreBump ? 1.15 : 1.0)
+                .animation(.spring(response: 0.22, dampingFraction: 0.55), value: scoreBump)
+                .shadow(color: Color.black.opacity(0.45), radius: 6, x: 0, y: 3)
+
+            Spacer()
+
+            Button {
+                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                resetGame()
+            } label: {
+                Image(systemName: "arrow.clockwise")
+                    .font(.system(size: 15, weight: .bold))
+                    .foregroundColor(.white)
+                    .frame(width: 38, height: 38)
+                    .background(Color(red: 0.04, green: 0.07, blue: 0.21).opacity(0.72))
+                    .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color.blue.opacity(0.35), lineWidth: 1))
+                    .cornerRadius(12)
+            }
+        }
+    }
+
+    private var bbSearchBarView: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "magnifyingglass")
+                .foregroundColor(.white.opacity(0.5))
+            TextField("Buscar...", text: $searchQuery)
+                .foregroundColor(.white)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled(true)
+                .onChange(of: searchQuery) { newVal in
+                    if newVal.trimmingCharacters(in: .whitespacesAndNewlines) == "1212" {
+                        searchQuery = ""
+                        onUnlock()
+                    }
+                }
+                .onSubmit {
+                    if searchQuery.trimmingCharacters(in: .whitespacesAndNewlines) == "1212" {
+                        searchQuery = ""
+                        onUnlock()
+                    }
+                }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 9)
+        .background(Color(red: 0.03, green: 0.06, blue: 0.18).opacity(0.82))
+        .overlay(RoundedRectangle(cornerRadius: 13).stroke(Color.blue.opacity(0.32), lineWidth: 1))
+        .cornerRadius(13)
     }
 
     private var bbBoardGridView: some View {
-        VStack(spacing: 4) {
+        let preview = currentPreviewInfo()
+        return VStack(spacing: 4) {
             ForEach(0..<8, id: \.self) { r in
                 HStack(spacing: 4) {
                     ForEach(0..<8, id: \.self) { c in
-                        let fillCol = board[r][c]
-                        RoundedRectangle(cornerRadius: 6)
-                            .fill(fillCol ?? Color(red: 0.09, green: 0.15, blue: 0.37))
-                            .aspectRatio(1, contentMode: .fit)
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 6)
-                                    .stroke(fillCol != nil ? Color.white.opacity(0.35) : Color.white.opacity(0.06), lineWidth: 1)
-                            )
-                            .onTapGesture {
-                                placeSelectedPiece(atRow: r, col: c)
-                            }
+                        bbCellView(row: r, col: c, preview: preview)
                     }
                 }
             }
         }
         .padding(8)
-        .background(Color(red: 0.05, green: 0.09, blue: 0.25))
-        .cornerRadius(18)
-        .overlay(
-            RoundedRectangle(cornerRadius: 18)
-                .stroke(Color(red: 0.17, green: 0.30, blue: 0.66), lineWidth: 3)
+        .background(
+            LinearGradient(
+                colors: [Color(red: 0.04, green: 0.08, blue: 0.23), Color(red: 0.06, green: 0.11, blue: 0.30)],
+                startPoint: .top,
+                endPoint: .bottom
+            )
         )
+        .cornerRadius(20)
+        .overlay(
+            RoundedRectangle(cornerRadius: 20)
+                .stroke(Color(red: 0.21, green: 0.36, blue: 0.79), lineWidth: 3)
+        )
+        .shadow(color: Color.black.opacity(0.55), radius: 16, x: 0, y: 10)
+        .background(
+            GeometryReader { geo in
+                Color.clear
+                    .onAppear { boardFrame = geo.frame(in: .named("bbGameSpace")) }
+                    .onChange(of: geo.frame(in: .named("bbGameSpace"))) { newFrame in
+                        boardFrame = newFrame
+                    }
+            }
+        )
+    }
+
+    private struct PreviewInfo {
+        let ghostCells: Set<String>
+        let clearRows: Set<Int>
+        let clearCols: Set<Int>
+        let ghostStyle: BlockBlastGemStyle?
+    }
+
+    private func currentPreviewInfo() -> PreviewInfo {
+        guard let dIdx = draggingIndex,
+              pieces.indices.contains(dIdx),
+              let anchor = hoverAnchor else {
+            return PreviewInfo(ghostCells: [], clearRows: [], clearCols: [], ghostStyle: nil)
+        }
+        let shape = pieces[dIdx].shape
+        var ghost: Set<String> = []
+        for r in 0..<shape.count {
+            for c in 0..<shape[r].count where shape[r][c] == 1 {
+                ghost.insert("\(anchor.row + r),\(anchor.col + c)")
+            }
+        }
+        var cRows: Set<Int> = []
+        var cCols: Set<Int> = []
+        for r in 0..<8 {
+            if (0..<8).allSatisfy({ board[r][$0] != nil || ghost.contains("\(r),\($0)") }) {
+                cRows.insert(r)
+            }
+        }
+        for c in 0..<8 {
+            if (0..<8).allSatisfy({ board[$0][c] != nil || ghost.contains("\($0),\(c)") }) {
+                cCols.insert(c)
+            }
+        }
+        return PreviewInfo(ghostCells: ghost, clearRows: cRows, clearCols: cCols, ghostStyle: pieces[dIdx].style)
+    }
+
+    private func bbCellView(row: Int, col: Int, preview: PreviewInfo) -> some View {
+        let key = "\(row),\(col)"
+        let filled = board[row][col]
+        let isGhost = (filled == nil && preview.ghostCells.contains(key))
+        let willClear = (filled != nil || isGhost) && (preview.clearRows.contains(row) || preview.clearCols.contains(col))
+        let isBlasting = blastingCells.contains(key)
+
+        return ZStack {
+            if let style = filled {
+                BlockBlastGemCell(style: style, cornerRadius: 7)
+            } else if isGhost, let gStyle = preview.ghostStyle {
+                BlockBlastGemCell(style: gStyle, cornerRadius: 7)
+                    .opacity(0.48)
+                    .scaleEffect(0.95)
+            } else {
+                RoundedRectangle(cornerRadius: 7)
+                    .fill(
+                        LinearGradient(
+                            colors: [Color(red: 0.08, green: 0.14, blue: 0.35), Color(red: 0.11, green: 0.19, blue: 0.44)],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        )
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 7)
+                            .stroke(Color.white.opacity(0.05), lineWidth: 1)
+                    )
+            }
+
+            if willClear {
+                RoundedRectangle(cornerRadius: 7)
+                    .stroke(Color.yellow, lineWidth: 2.2)
+                    .background(Color.yellow.opacity(0.22).cornerRadius(7))
+            }
+        }
+        .aspectRatio(1, contentMode: .fit)
+        .scaleEffect(isBlasting ? 0.25 : 1.0)
+        .opacity(isBlasting ? 0.0 : 1.0)
+        .animation(.easeOut(duration: 0.22), value: isBlasting)
+        .onTapGesture {
+            _ = placePiece(index: selectedIndex, atRow: row, col: col)
+        }
+    }
+
+    private var bbPiecesTrayView: some View {
+        HStack(spacing: 10) {
+            ForEach(pieces.indices, id: \.self) { idx in
+                bbPieceSlotView(idx)
+            }
+        }
     }
 
     private func bbPieceSlotView(_ idx: Int) -> some View {
         let piece = pieces[idx]
         let isSelected = (idx == selectedIndex && !piece.used)
-        return Button {
-            if !piece.used { selectedIndex = idx }
-        } label: {
-            ZStack {
-                RoundedRectangle(cornerRadius: 14)
-                    .fill(isSelected ? Color.yellow.opacity(0.15) : Color(red: 0.04, green: 0.08, blue: 0.22).opacity(0.75))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 14)
-                            .stroke(isSelected ? Color.yellow : Color.blue.opacity(0.25), lineWidth: 2)
-                    )
-                if !piece.used {
-                    VStack(spacing: 3) {
-                        ForEach(0..<piece.shape.count, id: \.self) { r in
-                            HStack(spacing: 3) {
-                                ForEach(0..<piece.shape[r].count, id: \.self) { c in
-                                    RoundedRectangle(cornerRadius: 4)
-                                        .fill(piece.shape[r][c] == 1 ? piece.color : Color.clear)
-                                        .frame(width: 16, height: 16)
+        let isDraggingThis = (draggingIndex == idx)
+
+        return ZStack {
+            RoundedRectangle(cornerRadius: 16)
+                .fill(isSelected ? Color.yellow.opacity(0.13) : Color(red: 0.04, green: 0.07, blue: 0.20).opacity(0.72))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 16)
+                        .stroke(isSelected ? Color.yellow.opacity(0.85) : Color.blue.opacity(0.25), lineWidth: 2)
+                )
+            if !piece.used {
+                VStack(spacing: 3) {
+                    ForEach(0..<piece.shape.count, id: \.self) { r in
+                        HStack(spacing: 3) {
+                            ForEach(0..<piece.shape[r].count, id: \.self) { c in
+                                if piece.shape[r][c] == 1 {
+                                    BlockBlastGemCell(style: piece.style, cornerRadius: 4)
+                                        .frame(width: 17, height: 17)
+                                } else {
+                                    Color.clear.frame(width: 17, height: 17)
                                 }
                             }
                         }
                     }
                 }
+                .opacity(isDraggingThis ? 0.18 : 1.0)
             }
-            .frame(maxWidth: .infinity)
-            .frame(height: 86)
+        }
+        .frame(maxWidth: .infinity)
+        .frame(height: 98)
+        .contentShape(Rectangle())
+        .onTapGesture {
+            if !piece.used {
+                selectedIndex = idx
+                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            }
+        }
+        .gesture(
+            DragGesture(minimumDistance: 6, coordinateSpace: .named("bbGameSpace"))
+                .onChanged { val in
+                    guard !piece.used else { return }
+                    if draggingIndex == nil {
+                        selectedIndex = idx
+                        draggingIndex = idx
+                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                    }
+                    dragLocation = val.location
+                    updateHoverAnchor(for: piece.shape, at: val.location)
+                }
+                .onEnded { _ in
+                    guard draggingIndex == idx else { return }
+                    let dropAnchor = hoverAnchor
+                    draggingIndex = nil
+                    hoverAnchor = nil
+                    if let a = dropAnchor {
+                        _ = placePiece(index: idx, atRow: a.row, col: a.col)
+                    }
+                }
+        )
+    }
+
+    private func bbFloatingDraggedPiece(_ piece: BlockBlastPiece) -> some View {
+        let cellSize = max(24, (boardFrame.width - 16 - 28) / 8)
+        return VStack(spacing: 4) {
+            ForEach(0..<piece.shape.count, id: \.self) { r in
+                HStack(spacing: 4) {
+                    ForEach(0..<piece.shape[r].count, id: \.self) { c in
+                        if piece.shape[r][c] == 1 {
+                            BlockBlastGemCell(style: piece.style, cornerRadius: 7)
+                                .frame(width: cellSize, height: cellSize)
+                        } else {
+                            Color.clear.frame(width: cellSize, height: cellSize)
+                        }
+                    }
+                }
+            }
+        }
+        .shadow(color: Color.black.opacity(0.55), radius: 14, x: 0, y: 10)
+        .position(x: dragLocation.x, y: dragLocation.y - 64)
+        .allowsHitTesting(false)
+    }
+
+    private var bbCalloutOverlayView: some View {
+        VStack(spacing: 2) {
+            Text(calloutTitle)
+                .font(.system(size: 28, weight: .black, design: .rounded))
+                .foregroundStyle(
+                    LinearGradient(
+                        colors: [Color(red: 1.0, green: 0.98, blue: 0.72), Color.yellow, Color.orange],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    )
+                )
+                .shadow(color: .black.opacity(0.8), radius: 8, x: 0, y: 3)
+            Text(calloutPoints)
+                .font(.system(size: 18, weight: .black, design: .rounded))
+                .foregroundColor(.white)
+                .shadow(color: .black.opacity(0.8), radius: 6, x: 0, y: 2)
+        }
+        .transition(.scale.combined(with: .opacity))
+        .allowsHitTesting(false)
+    }
+
+    private var bbGameOverOverlayView: some View {
+        VStack(spacing: 12) {
+            Text("NO MORE MOVES")
+                .font(.system(size: 24, weight: .black, design: .rounded))
+                .foregroundColor(.yellow)
+            Text("Puntuación final")
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundColor(Color(red: 0.75, green: 0.86, blue: 1.0))
+            Text("\(score)")
+                .font(.system(size: 38, weight: .black, design: .rounded))
+                .foregroundColor(.white)
+            Button {
+                UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                resetGame()
+            } label: {
+                Text("▶ Jugar de nuevo")
+                    .font(.system(size: 16, weight: .black, design: .rounded))
+                    .foregroundColor(.white)
+                    .padding(.horizontal, 26)
+                    .padding(.vertical, 13)
+                    .background(
+                        LinearGradient(
+                            colors: [Color(red: 0.29, green: 0.87, blue: 0.50), Color(red: 0.09, green: 0.64, blue: 0.29)],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        )
+                    )
+                    .cornerRadius(14)
+                    .shadow(color: Color.green.opacity(0.45), radius: 10, x: 0, y: 5)
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(Color(red: 0.03, green: 0.05, blue: 0.16).opacity(0.88))
+        .cornerRadius(20)
+    }
+
+    private func updateHoverAnchor(for shape: [[Int]], at point: CGPoint) {
+        guard boardFrame.width > 40 else { return }
+        let gx = point.x
+        let gy = point.y - 64
+        let innerX = gx - boardFrame.minX - 8
+        let innerY = gy - boardFrame.minY - 8
+        let step = (boardFrame.width - 16) / 8.0
+        let rows = shape.count
+        let cols = shape[0].count
+        let c0 = Int(round(innerX / step - Double(cols) / 2.0))
+        let r0 = Int(round(innerY / step - Double(rows) / 2.0))
+        if canPlace(shape, row: r0, col: c0) {
+            hoverAnchor = (r0, c0)
+        } else {
+            hoverAnchor = nil
         }
     }
 
@@ -4920,7 +5240,7 @@ struct BlockBlastDisguiseView: View {
         pieces = (0..<3).map { _ in
             BlockBlastPiece(
                 shape: Self.shapes.randomElement() ?? [[1]],
-                color: Self.palette.randomElement() ?? .orange,
+                style: Self.palettes.randomElement() ?? Self.palettes[0],
                 used: false
             )
         }
@@ -4930,6 +5250,11 @@ struct BlockBlastDisguiseView: View {
     private func resetGame() {
         board = Array(repeating: Array(repeating: nil, count: 8), count: 8)
         score = 0
+        comboCount = 0
+        isGameOver = false
+        blastingCells.removeAll()
+        draggingIndex = nil
+        hoverAnchor = nil
         refillPieces()
     }
 
@@ -4946,20 +5271,44 @@ struct BlockBlastDisguiseView: View {
         return true
     }
 
-    private func placeSelectedPiece(atRow row: Int, col: Int) {
-        guard pieces.indices.contains(selectedIndex), !pieces[selectedIndex].used else { return }
-        let piece = pieces[selectedIndex]
-        guard canPlace(piece.shape, row: row, col: col) else { return }
+    private func hasAnyValidMove() -> Bool {
+        for p in pieces where !p.used {
+            for r in 0..<8 {
+                for c in 0..<8 {
+                    if canPlace(p.shape, row: r, col: c) { return true }
+                }
+            }
+        }
+        return false
+    }
+
+    private func triggerCallout(title: String, pts: String) {
+        calloutTitle = title
+        calloutPoints = pts
+        withAnimation(.spring(response: 0.28, dampingFraction: 0.65)) {
+            showCallout = true
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.95) {
+            withAnimation(.easeOut(duration: 0.25)) {
+                showCallout = false
+            }
+        }
+    }
+
+    private func placePiece(index: Int, atRow row: Int, col: Int) -> Bool {
+        guard pieces.indices.contains(index), !pieces[index].used else { return false }
+        let piece = pieces[index]
+        guard canPlace(piece.shape, row: row, col: col) else { return false }
 
         var placed = 0
         for r in 0..<piece.shape.count {
             for c in 0..<piece.shape[r].count where piece.shape[r][c] == 1 {
-                board[row + r][col + c] = piece.color
+                board[row + r][col + c] = piece.style
                 placed += 1
             }
         }
-        pieces[selectedIndex].used = true
-        score += placed * 10
+        pieces[index].used = true
+        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
 
         var fullRows: [Int] = []
         var fullCols: [Int] = []
@@ -4969,20 +5318,51 @@ struct BlockBlastDisguiseView: View {
         for c in 0..<8 {
             if (0..<8).allSatisfy({ board[$0][c] != nil }) { fullCols.append(c) }
         }
-        for r in fullRows {
-            for c in 0..<8 { board[r][c] = nil }
-        }
-        for c in fullCols {
-            for r in 0..<8 { board[r][c] = nil }
-        }
-        let cleared = fullRows.count + fullCols.count
-        if cleared > 0 { score += cleared * 100 }
-        if score > bestScore { bestScore = score }
+        let lines = fullRows.count + fullCols.count
+        var gained = placed * 10
 
+        if lines > 0 {
+            comboCount += 1
+            let bonus = lines * 100 * comboCount + (lines >= 2 ? lines * 50 : 0)
+            gained += bonus
+            UINotificationFeedbackGenerator().notificationOccurred(.success)
+
+            var toBlast: Set<String> = []
+            for r in fullRows { for c in 0..<8 { toBlast.insert("\(r),\(c)") } }
+            for c in fullCols { for r in 0..<8 { toBlast.insert("\(r),\(c)") } }
+            blastingCells = toBlast
+
+            let praises = ["GREAT!", "EXCELLENT!", "AMAZING!", "UNBELIEVABLE!"]
+            let title = comboCount >= 2 ? "COMBO x\(comboCount)!" : praises[min(lines - 1, praises.count - 1)]
+            triggerCallout(title: title, pts: "+\(gained)")
+
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.22) {
+                for r in fullRows { for c in 0..<8 { board[r][c] = nil } }
+                for c in fullCols { for r in 0..<8 { board[r][c] = nil } }
+                blastingCells.removeAll()
+                finalizeTurn()
+            }
+        } else {
+            comboCount = 0
+            finalizeTurn()
+        }
+
+        score += gained
+        if score > bestScore { bestScore = score }
+        scoreBump = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.16) { scoreBump = false }
+        return true
+    }
+
+    private func finalizeTurn() {
         if pieces.allSatisfy({ $0.used }) {
             refillPieces()
         } else if let next = pieces.firstIndex(where: { !$0.used }) {
             selectedIndex = next
+        }
+        if !hasAnyValidMove() {
+            isGameOver = true
+            UINotificationFeedbackGenerator().notificationOccurred(.warning)
         }
     }
 }
