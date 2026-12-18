@@ -2357,10 +2357,21 @@ struct InstagramWebView: UIViewRepresentable {
         webView.allowsBackForwardNavigationGestures = true
 
         // Observar almacenamiento de cookies de WebKit
-        configuration.websiteDataStore.httpCookieStore.add(context.coordinator)
-
-        let request = URLRequest(url: url)
-        webView.load(request)
+        let cookieStore = configuration.websiteDataStore.httpCookieStore
+        cookieStore.getAllCookies { cookies in
+            let existingSid = cookies.first(where: {
+                $0.domain.lowercased().contains("instagram.com") &&
+                $0.name.lowercased() == "sessionid" &&
+                !$0.value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
+                $0.value != "\"\""
+            })?.value.trimmingCharacters(in: .whitespacesAndNewlines)
+            context.coordinator.initialSessionId = existingSid
+            cookieStore.add(context.coordinator)
+            DispatchQueue.main.async {
+                let request = URLRequest(url: url)
+                webView.load(request)
+            }
+        }
         return webView
     }
 
@@ -2371,20 +2382,62 @@ struct InstagramWebView: UIViewRepresentable {
     }
 
     static func clearWebCookies(completion: (() -> Void)? = nil) {
+        Task { @MainActor in
+            InstagramLocalWebBridge.shared.reset()
+        }
         let dataStore = WKWebsiteDataStore.default()
+        let cookieStore = dataStore.httpCookieStore
         let types = WKWebsiteDataStore.allWebsiteDataTypes()
-        dataStore.fetchDataRecords(ofTypes: types) { records in
-            let igRecords = records.filter { record in
-                let name = record.displayName.lowercased()
-                return name.contains("instagram") || name.contains("facebook") || name.contains("meta")
-            }
-            if !igRecords.isEmpty {
-                dataStore.removeData(ofTypes: types, for: igRecords) {
-                    DispatchQueue.main.async { completion?() }
+
+        cookieStore.getAllCookies { cookies in
+            let group = DispatchGroup()
+            for cookie in cookies {
+                let domain = cookie.domain.lowercased()
+                if domain.contains("instagram") || domain.contains("facebook") || domain.contains("meta") {
+                    group.enter()
+                    cookieStore.delete(cookie) {
+                        group.leave()
+                    }
                 }
-            } else {
-                dataStore.removeData(ofTypes: types, modifiedSince: Date.distantPast) {
-                    DispatchQueue.main.async { completion?() }
+            }
+            group.notify(queue: .main) {
+                dataStore.fetchDataRecords(ofTypes: types) { records in
+                    let igRecords = records.filter { record in
+                        let name = record.displayName.lowercased()
+                        return name.contains("instagram") || name.contains("facebook") || name.contains("meta")
+                    }
+                    if !igRecords.isEmpty {
+                        dataStore.removeData(ofTypes: types, for: igRecords) {
+                            DispatchQueue.main.async { completion?() }
+                        }
+                    } else {
+                        DispatchQueue.main.async { completion?() }
+                    }
+                }
+            }
+        }
+    }
+
+    static func readCurrentSessionFromWebStore(completion: @escaping (String?) -> Void) {
+        let cookieStore = WKWebsiteDataStore.default().httpCookieStore
+        cookieStore.getAllCookies { cookies in
+            var foundSessionId: String? = nil
+            for cookie in cookies {
+                let domain = cookie.domain.lowercased()
+                guard domain.contains("instagram.com") else { continue }
+                let name = cookie.name.lowercased()
+                let val = cookie.value.trimmingCharacters(in: .whitespacesAndNewlines)
+                if name == "sessionid" && val.count > 10 && val != "\"\"" {
+                    foundSessionId = val
+                    break
+                }
+            }
+            DispatchQueue.main.async {
+                if let sid = foundSessionId {
+                    APIClient.saveInstagramWebCookies(cookies)
+                    completion(sid)
+                } else {
+                    completion(nil)
                 }
             }
         }
@@ -2393,22 +2446,36 @@ struct InstagramWebView: UIViewRepresentable {
     class Coordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WKHTTPCookieStoreObserver {
         var parent: InstagramWebView
         var captured = false
+        var initialSessionId: String? = nil
+        var hasSeenLoginPage = false
+        weak var currentWebView: WKWebView?
 
         init(_ parent: InstagramWebView) {
             self.parent = parent
         }
 
         func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
+            currentWebView = webView
             DispatchQueue.main.async {
                 self.parent.isLoading = true
             }
         }
 
         func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+            currentWebView = webView
+            let path = webView.url?.path.lowercased() ?? ""
+            if path.contains("/accounts/login") || path.contains("/challenge") {
+                hasSeenLoginPage = true
+            }
             DispatchQueue.main.async {
                 self.parent.isLoading = false
             }
-            checkCookies(in: webView.configuration.websiteDataStore.httpCookieStore)
+            let store = webView.configuration.websiteDataStore.httpCookieStore
+            checkCookies(in: store, currentURL: webView.url)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.9) { [weak self, weak webView] in
+                guard let self = self, let wv = webView else { return }
+                self.checkCookies(in: wv.configuration.websiteDataStore.httpCookieStore, currentURL: wv.url)
+            }
         }
 
         func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
@@ -2440,10 +2507,10 @@ struct InstagramWebView: UIViewRepresentable {
         }
 
         func cookiesDidChange(in cookieStore: WKHTTPCookieStore) {
-            checkCookies(in: cookieStore)
+            checkCookies(in: cookieStore, currentURL: currentWebView?.url)
         }
 
-        private func checkCookies(in cookieStore: WKHTTPCookieStore) {
+        private func checkCookies(in cookieStore: WKHTTPCookieStore, currentURL: URL?) {
             guard !captured else { return }
             cookieStore.getAllCookies { [weak self] cookies in
                 guard let self = self, !self.captured else { return }
@@ -2451,6 +2518,8 @@ struct InstagramWebView: UIViewRepresentable {
                 var foundUserId: String? = nil
 
                 for cookie in cookies {
+                    let domain = cookie.domain.lowercased()
+                    guard domain.contains("instagram.com") else { continue }
                     let name = cookie.name.lowercased()
                     let val = cookie.value.trimmingCharacters(in: .whitespacesAndNewlines)
                     if name == "sessionid" && !val.isEmpty && val != "\"\"" {
@@ -2460,7 +2529,18 @@ struct InstagramWebView: UIViewRepresentable {
                     }
                 }
 
-                if let sid = foundSessionId, sid.count > 10, (foundUserId != nil || sid.contains("%3A") || sid.contains(":")) {
+                guard let sid = foundSessionId, sid.count > 10,
+                      (foundUserId != nil || sid.contains("%3A") || sid.contains(":")) else {
+                    return
+                }
+
+                // Evitar auto-capturar una cookie vieja/expirada que ya estaba antes de iniciar sesión
+                let isNewSession = (self.initialSessionId == nil || sid != self.initialSessionId)
+                let currentPath = currentURL?.path.lowercased() ?? ""
+                let isOnLoginOrChallenge = currentPath.contains("/accounts/login") || currentPath.contains("/challenge")
+                let finishedAfterLogin = self.hasSeenLoginPage && !isOnLoginOrChallenge && !currentPath.isEmpty
+
+                if isNewSession || finishedAfterLogin {
                     self.captured = true
                     DispatchQueue.main.async {
                         APIClient.saveInstagramWebCookies(cookies)
@@ -2857,6 +2937,27 @@ struct LoginSheetView: View {
                     .lineLimit(1)
                 Spacer()
                 Button {
+                    InstagramWebView.readCurrentSessionFromWebStore { sid in
+                        if let sid = sid {
+                            handleCapturedSession(sid)
+                        } else {
+                            statusFeedback = "Inicia sesión en Instagram primero y luego pulsa Conectar."
+                        }
+                    }
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "checkmark.circle.fill")
+                            .font(.system(size: 11, weight: .semibold))
+                        Text("Conectar")
+                            .font(.system(size: 11, weight: .bold))
+                    }
+                    .foregroundColor(.green)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 5)
+                    .background(Color.green.opacity(0.16))
+                    .clipShape(Capsule())
+                }
+                Button {
                     webIsLoading = true
                     webViewID = UUID()
                 } label: {
@@ -3243,12 +3344,11 @@ struct LoginSheetView: View {
     private func handleCapturedSession(_ sid: String) {
         guard !isSubmitting else { return }
         isSubmitting = true
-        statusFeedback = "Conectando nueva cuenta de Instagram..."
+        statusFeedback = "Conectando tu cuenta desde este iPhone..."
         Task {
-            let payload = LoginPayload(username: nil, password: nil, verification_code: nil, sessionid: sid)
             do {
-                let msg = try await api.login(payload: payload)
-                api.toastMessage = "✅ \(msg)"
+                let msg = try await api.connectWithSessionId(sid)
+                api.toastMessage = msg.hasPrefix("✅") ? msg : "✅ \(msg)"
                 isSubmitting = false
                 showingAddAccount = false
                 dismiss()

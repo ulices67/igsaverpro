@@ -1039,6 +1039,7 @@ class APIClient: ObservableObject {
             throw NSError(domain: "IGSaver", code: 400, userInfo: [NSLocalizedDescriptionKey: "Pega una cookie sessionid válida."])
         }
         if useLocalIPDirectMode {
+            InstagramLocalWebBridge.shared.reset()
             Self.saveSessionId(cleanSid)
             var jar = Self.loadInstagramWebCookies()
             jar["sessionid"] = cleanSid
@@ -2195,6 +2196,17 @@ final class InstagramLocalWebBridge: NSObject, WKNavigationDelegate {
     private var isReady = false
     private var isLoadingPage = false
     private var waiters: [CheckedContinuation<Void, Never>] = []
+
+    func reset() {
+        webView?.stopLoading()
+        webView?.removeFromSuperview()
+        webView = nil
+        isReady = false
+        isLoadingPage = false
+        let list = waiters
+        waiters.removeAll()
+        for c in list { c.resume() }
+    }
 
     func ensureLoaded(fallbackSessionId: String?) async {
         if isReady, let wv = webView, wv.url?.host?.contains("instagram.com") == true {
